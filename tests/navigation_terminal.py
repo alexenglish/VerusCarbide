@@ -366,6 +366,61 @@ def run_dashboard():
         server.server_close()
 
 
+def run_scroll_bursts():
+    server = daemon(VRSC)
+    txid = 'a' * 64
+    input_count, output_count = 24, 16
+    server.rpc_handlers = {
+        'getrawtransaction': lambda args: dict(
+            txid=args[0],
+            vin=[dict(txid=f'{index + 1:064x}', vout=0) for index in range(input_count)]
+            if args[0] == txid else [],
+            vout=[dict(n=index, value=1, scriptPubKey={})
+                  for index in range(output_count if args[0] == txid else 1)],
+        ),
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix='carbide-scroll-') as directory:
+            root = Path(directory)
+            conf = root / 'VRSC.conf'
+            conf.write_text(f'rpcconnect=127.0.0.1\nrpcport={server.server_port}\n')
+            terminal = Terminal(root, conf)
+            try:
+                terminal.key(b'/' + txid.encode() + b'\r')
+                wait(terminal, 'INPUT 0')
+                assert 'e offer proof' not in ' '.join(terminal.screen().split())
+                screen = terminal.key(b'j' * 300 + b'k')
+                assert 'INPUT 3' in screen and 'INPUT 12' not in screen, screen
+                assert 'inputs · 16 outputs below' in screen, screen
+                terminal.key(b'\r')
+                wait(terminal, f'Txid: {4:064x}')
+                terminal.key(ESC)
+                assert 'OUTPUT 0' in terminal.key(b']'), terminal.screen()
+                assert 'more outputs below' in terminal.screen(), terminal.screen()
+                screen = terminal.resize(68, 40)
+                input_title = next(row for row in screen.splitlines() if '← INPUT 23' in row)
+                output_title = next(row for row in screen.splitlines() if '→ OUTPUT 0' in row)
+                assert output_title.index('→') == input_title.index('←') + 3, screen
+                screen = terminal.resize(160, 40)
+                output_title = next(row for row in screen.splitlines() if '→ OUTPUT 0' in row)
+                assert output_title.index('→') > 100, screen
+                for _ in range(4):
+                    screen = terminal.key(b'\x1b[B' * 4, .1)
+                assert 'OUTPUT 15' in screen and 'outputs below' not in screen, screen
+                assert 'INPUT 0' in terminal.key(b'['), terminal.screen()
+                terminal.key(b'\t')
+                terminal.key(b'j' * 120 + b'/')
+                screen = terminal.key(b'j' * 12 + b'k' * 10)
+                assert '/ ' + 'j' * 12 + 'k' * 10 in screen, screen
+                terminal.key(ESC)
+                assert_quits(terminal)
+            finally:
+                dispose(terminal)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def run_mempool():
     server = daemon(VRSC)
     initial, newcomer = 'e' * 64, 'f' * 64
@@ -733,7 +788,7 @@ def run_token_control():
 
 
 def run_marketplace_discovery():
-    funding, posting = 'a' * 64, 'c' * 64
+    funding, posting, spending = 'a' * 64, 'c' * 64, 'd' * 64
     block_hash = lambda height: f'{1000 + height:064x}'
     # A full V4 offer template published as the last output of a different
     # posting transaction, without a spend of funding output 1.
@@ -752,6 +807,8 @@ def run_marketplace_discovery():
     publication = dict(txid=posting, vin=[], vout=[
         lock, dict(n=1, valueSat=0, scriptPubKey=dict(hex=offer_script, type='nulldata'))
     ])
+    spend = dict(txid=spending, blockhash=block_hash(18), height=18, confirmations=3,
+                 vin=[dict(txid=funding, vout=0)], vout=[dict(n=0, valueSat=25000, scriptPubKey={})])
     scanned = []
 
     def block(params):
@@ -760,9 +817,9 @@ def run_marketplace_discovery():
         verbosity = params[1] if len(params) > 1 else 1
         if verbosity == 2:
             scanned.append(height)
-        transactions = [publication] if height == 10 else [fund] if height == 2 else [
+        transactions = {2: [fund], 10: [publication], 18: [spend]}.get(height, [
             dict(txid=f'{2000 + height:064x}', vin=[dict(coinbase='00')], vout=[])
-        ]
+        ])
         return dict(hash=block_hash(height), height=height, time=1700000000 + height,
                     size=100, confirmations=21-height, previousblockhash=block_hash(height-1),
                     tx=transactions if verbosity == 2 else [tx['txid'] for tx in transactions])
@@ -775,7 +832,7 @@ def run_marketplace_discovery():
         'getblockhash': lambda params: block_hash(int(params[0])),
         'getblock': block,
         'getblockheader': block,
-        'getrawtransaction': lambda params: {funding: fund, posting: publication}.get(params[0]),
+        'getrawtransaction': lambda params: {funding: fund, posting: publication, spending: spend}.get(params[0]),
     }
     try:
         with tempfile.TemporaryDirectory(prefix='carbide-historical-offer-') as directory:
@@ -785,14 +842,24 @@ def run_marketplace_discovery():
             terminal = Terminal(root, conf)
             try:
                 wait(terminal, 'Recent Blocks')
+                terminal.resize(200, 40)
                 terminal.key(b'/' + funding.encode() + b'\r')
                 wait(terminal, 'Outputs 2')
+                wait(terminal, 'e offer proof')
+                terminal.key(b'/' + spending.encode() + b'\r')
+                wait(terminal, 'Txid: ' + spending)
+                wait(terminal, 'e offer proof')
+                assert 'e offer proof' not in terminal.key(b']')
+                assert 'e offer proof' in terminal.key(b'[')
+                terminal.key(b'/' + funding.encode() + b'\r')
+                wait(terminal, 'Txid: ' + funding)
                 terminal.key(b'e')
                 wait(terminal, 'Press e to search from 10')
                 assert [height for height in scanned if height <= 10] == list(range(2, 10)), scanned
                 terminal.key(b'e')
                 wait(terminal, 'Signed offer publication found')
                 wait(terminal, 'Signed offer publication:')
+                assert 'e offer proof' not in terminal.screen()
                 assert [height for height in scanned if height <= 10] == list(range(2, 11)), scanned
                 terminal.key(b'\x1b[H\r')
                 wait(terminal, 'Marketplace funding output:')
@@ -815,6 +882,8 @@ if __name__ == '__main__':
         run_shutdown()
     elif '--mempool-only' in sys.argv:
         run_mempool()
+    elif '--scroll-bursts' in sys.argv:
+        run_scroll_bursts()
     elif '--peers-only' in sys.argv:
         run_peers()
     elif '--dashboard-only' in sys.argv:
@@ -828,6 +897,7 @@ if __name__ == '__main__':
         run()
         run_peers()
         run_mempool()
+        run_scroll_bursts()
         run_dashboard()
         run_token_control()
         run_marketplace_discovery()

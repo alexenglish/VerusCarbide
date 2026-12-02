@@ -178,6 +178,37 @@ def run():
                 assert 'Allow API' not in terminal.screen(), terminal.screen()
             finally:
                 terminal.close()
+            (config/'config.toml').write_text(
+                f'[[connections]]\nnetwork="mainnet"\nchain="vDEX"\nconfig_file="{other}"\nstate="disabled"\n'
+            )
+            before = len(remote.requests)
+            terminal = Terminal(root, conf)
+            try:
+                terminal.key(b'/' + imported['txid'].encode() + b'\r')
+                wait(terminal, 'Txid: ' + imported['txid'])
+                terminal.key(b'\x1b[F\r')
+                wait(terminal, 'Txid: ' + EXPORT)
+                assert any(line.strip().startswith('>') and 'OUTPUT 7' in line
+                           for line in terminal.screen().splitlines()), terminal.screen()
+                assert len(remote.requests) == before, remote.requests[before:]
+                terminal.key(b'\x1b')
+                wait(terminal, 'Txid: ' + imported['txid'])
+
+                uncached = copy.deepcopy(imported)
+                uncached['txid'] = '3' * 64
+                new_export = '6' * 64
+                uncached['vout'][0]['scriptPubKey']['crosschainimport']['exporttxid'] = new_export
+                source.txs[uncached['txid']] = uncached
+                remote.txs[new_export] = dict(remote.txs[EXPORT], txid=new_export)
+                terminal.key(b'/' + uncached['txid'].encode() + b'\r')
+                wait(terminal, 'Txid: ' + uncached['txid'])
+                terminal.key(b'\x1b[F\r')
+                wait(terminal, '1 connect once')
+                assert len(remote.requests) == before, remote.requests[before:]
+                terminal.key(b'1')
+                wait(terminal, 'Txid: ' + new_export)
+            finally:
+                terminal.close()
     finally:
         for server in (source, remote):
             server.shutdown()

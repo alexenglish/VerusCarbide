@@ -4,6 +4,7 @@ use crate::bookmarks::{self, Book, Bookmark, Kind, Snapshot};
 use crate::world::{Network, SystemId};
 
 const TILE_HEIGHT: u16 = 4;
+const DIALOG_MAX_WIDTH: u16 = 80;
 
 type Key = (SystemId, Kind, String);
 enum Message {
@@ -14,10 +15,60 @@ enum Message {
 }
 struct Editor {
     fields: [String; 3],
+    cursors: [usize; 3],
     field: usize,
     kind: Kind,
     editing: bool,
 }
+impl Editor {
+    fn new(fields: [String; 3], field: usize, kind: Kind, editing: bool) -> Self {
+        let cursors = fields.each_ref().map(String::len);
+        Self {
+            fields,
+            cursors,
+            field,
+            kind,
+            editing,
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        let field = &mut self.fields[self.field];
+        let cursor = &mut self.cursors[self.field];
+        let mut end = text.len().min(4096usize.saturating_sub(field.len()));
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        field.insert_str(*cursor, &text[..end]);
+        *cursor += end;
+    }
+
+    fn edit_key(&mut self, code: KeyCode) {
+        let field = &mut self.fields[self.field];
+        let cursor = &mut self.cursors[self.field];
+        let previous = field[..*cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        let next = *cursor + field[*cursor..].chars().next().map_or(0, char::len_utf8);
+        match code {
+            KeyCode::Left => *cursor = previous,
+            KeyCode::Right => *cursor = next,
+            KeyCode::Home => *cursor = 0,
+            KeyCode::End => *cursor = field.len(),
+            KeyCode::Backspace => {
+                field.drain(previous..*cursor);
+                *cursor = previous;
+            }
+            KeyCode::Delete => {
+                field.drain(*cursor..next);
+            }
+            KeyCode::Char(c) if !c.is_control() => self.insert(c.encode_utf8(&mut [0; 4])),
+            _ => {}
+        }
+    }
+}
+
 pub(super) struct Workspace {
     book: Option<Book>,
     pub open: bool,
@@ -123,8 +174,7 @@ impl Workspace {
             && self.lookup.is_none()
             && let Some(editor) = &mut self.editor
         {
-            let field = &mut editor.fields[editor.field];
-            field.extend(text.chars().take(4096usize.saturating_sub(field.len())));
+            editor.insert(text);
         }
     }
     pub fn editing(&self) -> bool {
@@ -311,16 +361,16 @@ impl Workspace {
     }
     pub fn add_current(&mut self, config: &Config, state: &AppState) -> Result<()> {
         let bookmark = current_bookmark(config, state)?;
-        self.editor = Some(Editor {
-            fields: [
+        self.editor = Some(Editor::new(
+            [
                 bookmark.system_id.to_string(),
                 bookmark.target,
                 bookmark.description,
             ],
-            field: 2,
-            kind: bookmark.kind,
-            editing: false,
-        });
+            2,
+            bookmark.kind,
+            false,
+        ));
         self.message.clear();
         Ok(())
     }
@@ -355,12 +405,6 @@ impl Workspace {
                 KeyCode::BackTab | KeyCode::Up if !editor.editing => {
                     editor.field = (editor.field + 2) % 3
                 }
-                KeyCode::Backspace => {
-                    editor.fields[editor.field].pop();
-                }
-                KeyCode::Char(c) if !c.is_control() && editor.fields[editor.field].len() < 4096 => {
-                    editor.fields[editor.field].push(c)
-                }
                 KeyCode::Enter => {
                     let result = (|| -> Result<()> {
                         let book = self.book.as_mut().context("bookmark file unavailable")?;
@@ -387,7 +431,7 @@ impl Workspace {
                         Err(e) => self.message = e.to_string(),
                     }
                 }
-                _ => {}
+                _ => editor.edit_key(code),
             }
             return;
         }
@@ -431,21 +475,21 @@ impl Workspace {
             }
             KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.page_size.get()),
             KeyCode::Char('n') => {
-                self.editor = Some(Editor {
-                    fields: [config.chain_cache_key(), String::new(), String::new()],
-                    field: 1,
-                    kind: Kind::Auto,
-                    editing: false,
-                })
+                self.editor = Some(Editor::new(
+                    [config.chain_cache_key(), String::new(), String::new()],
+                    1,
+                    Kind::Auto,
+                    false,
+                ))
             }
             KeyCode::Char('e') => {
                 if let Some(b) = self.selected() {
-                    self.editor = Some(Editor {
-                        fields: [b.system_id.to_string(), b.target, b.description],
-                        field: 2,
-                        kind: b.kind,
-                        editing: true,
-                    });
+                    self.editor = Some(Editor::new(
+                        [b.system_id.to_string(), b.target, b.description],
+                        2,
+                        b.kind,
+                        true,
+                    ));
                 }
             }
             KeyCode::Char('x') => self.deleting = self.selected().is_some(),
@@ -552,9 +596,9 @@ impl Workspace {
         } else if let Some(editor) = &self.editor {
             (
                 if editor.editing {
-                    "Enter save description | Esc cancel"
+                    "Left/Right move cursor | Home/End | Enter save description | Esc cancel"
                 } else {
-                    "Tab/Shift-Tab or arrows select field | Enter save | Esc cancel"
+                    "Tab/Shift-Tab or Up/Down select field | Left/Right move cursor | Enter save | Esc cancel"
                 },
                 None,
             )
@@ -818,16 +862,22 @@ impl Workspace {
                 identity_property_line(theme, "Kind", editor.kind.label().into()),
                 Line::default(),
             ];
-            let width = usize::from(area.width.min(76));
+            let width = usize::from(dialog_width(area).saturating_sub(2));
             for (index, (label, value)) in ["System ID", "Target", "Description"]
                 .into_iter()
                 .zip(&editor.fields)
                 .enumerate()
             {
                 let active = index == editor.field;
-                let mut display = truncate_middle(value, width.saturating_sub(label.len() + 8));
-                display.push(if active { '_' } else { ' ' });
-                lines.push(selection_line(theme, active, format!("{label}: {display}")));
+                let mut line = selection_line(theme, active, format!("{label}: "));
+                let available = width.saturating_sub(line.width());
+                let display = if active && available > 0 {
+                    visible_edit_field(value, editor.cursors[index], available - 1)
+                } else {
+                    truncate_middle(value, available)
+                };
+                line.spans.push(Span::raw(display));
+                lines.push(line);
             }
             if !self.message.is_empty() {
                 lines.push(Line::styled(self.message.clone(), theme.muted()));
@@ -848,6 +898,43 @@ impl Workspace {
     }
 }
 
+fn dialog_width(area: Rect) -> u16 {
+    area.width.saturating_sub(2).min(DIALOG_MAX_WIDTH)
+}
+
+fn visible_edit_field(value: &str, cursor: usize, width: usize) -> String {
+    let (before, after) = value.split_at(cursor);
+    let before_width = Span::raw(before).width();
+    let after_width = Span::raw(after).width();
+    if before_width + after_width <= width {
+        return format!("{before}_{after}");
+    }
+
+    fn fit_chars(chars: impl Iterator<Item = char>, room: &mut usize) -> usize {
+        let mut bytes = 0;
+        for ch in chars {
+            let columns = Span::raw(ch.encode_utf8(&mut [0; 4]) as &str).width();
+            let Some(left) = room.checked_sub(columns) else {
+                break;
+            };
+            *room = left;
+            bytes += ch.len_utf8();
+        }
+        bytes
+    }
+
+    let after_room = after_width.min(width / 2);
+    let mut before_room = width - after_room;
+    let prefix_bytes = fit_chars(before.chars().rev(), &mut before_room);
+    let mut remaining = before_room + after_room;
+    let suffix_bytes = fit_chars(after.chars(), &mut remaining);
+    format!(
+        "{}_{}",
+        &before[before.len() - prefix_bytes..],
+        &after[..suffix_bytes]
+    )
+}
+
 fn render_dialog(
     frame: &mut Frame<'_>,
     theme: &Theme,
@@ -856,7 +943,7 @@ fn render_dialog(
     border: Style,
     lines: Vec<Line<'static>>,
 ) {
-    let width = area.width.saturating_sub(2).min(76);
+    let width = dialog_width(area);
     let body = Paragraph::new(lines)
         .style(theme.base())
         .wrap(Wrap { trim: false });

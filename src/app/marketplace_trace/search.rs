@@ -34,61 +34,96 @@ fn notice(state: &mut AppState, message: String) {
     });
 }
 
-pub(in crate::app) fn start(
-    state: &mut AppState,
-    config: &Config,
-    sender: &UnboundedSender<AppEvent>,
-) {
+struct FundingCandidate<'a> {
+    txid: &'a str,
+    height: u64,
+    hash: &'a str,
+    source: &'a str,
+    spent_height: Option<u64>,
+}
+
+fn funding_candidate<'a>(state: &'a AppState, txid: &str) -> Option<FundingCandidate<'a>> {
+    let tx = state.store.transaction(txid)?;
+    let height = tx.block_height?;
+    let hash = tx.block_hash.as_deref()?;
+    let source = tx.source_id.as_deref()?;
+    if !marketplace_funding_shape(&tx.raw_json)
+        || state.store.marketplace_contract(txid).is_some()
+        || super::orphan(&tx.raw_json)
+    {
+        return None;
+    }
+    Some(FundingCandidate {
+        txid: &tx.summary.txid,
+        height,
+        hash,
+        source,
+        spent_height: tx.raw_json["vout"][0]["spentHeight"]
+            .as_u64()
+            .filter(|height| *height > 0),
+    })
+}
+
+fn target(state: &AppState) -> Option<FundingCandidate<'_>> {
     let Screen::Transaction {
         txid,
         selected_flow,
         ..
     } = &state.screen
     else {
-        return;
+        return None;
     };
-    let Some(viewed) = state.store.transaction(txid) else {
-        return;
-    };
-    let flows = transaction_flows(&viewed.raw_json, &state.store);
-    let selected_input = transaction_flow_selections(&flows)
-        .get(*selected_flow)
-        .and_then(|(index, _)| flows.get(*index))
-        .filter(|flow| flow.kind == TransactionFlowKind::Input && flow.source_vout == Some(0))
-        .and_then(|flow| flow.source_txid.as_ref());
-    let candidates = selected_input.into_iter().chain(std::iter::once(txid));
-    let target = candidates
-        .filter_map(|candidate| {
-            let tx = state.store.transaction(candidate)?;
-            if !marketplace_funding_shape(&tx.raw_json)
-                || state.store.marketplace_contract(candidate).is_some()
-                || super::orphan(&tx.raw_json)
-            {
-                return None;
-            }
-            Some((
-                candidate.clone(),
-                tx.block_height?,
-                tx.block_hash.clone()?,
-                tx.source_id.clone()?,
-                tx.raw_json["vout"][0]["spentHeight"]
-                    .as_u64()
-                    .filter(|height| *height > 0)
-                    .or_else(|| {
-                        (selected_input == Some(candidate) && viewed.source_id == tx.source_id)
-                            .then_some(viewed.block_height)
-                            .flatten()
-                    }),
-            ))
+    let viewed = state.store.transaction(txid)?;
+    // Only decode the flow selection if an input could lead to eligible funding.
+    let possible_input = viewed.raw_json["vin"].as_array().is_some_and(|inputs| {
+        inputs.iter().any(|input| {
+            input["vout"].as_u64() == Some(0)
+                && input["txid"]
+                    .as_str()
+                    .is_some_and(|id| funding_candidate(state, id).is_some())
         })
-        .next();
-    let Some((funding, start, hash, source, spent_height)) = target else {
+    });
+    if possible_input {
+        let flows = transaction_flows(&viewed.raw_json, &state.store);
+        if let Some(mut candidate) = transaction_flow_selections(&flows)
+            .get(*selected_flow)
+            .and_then(|(index, _)| flows.get(*index))
+            .filter(|flow| flow.kind == TransactionFlowKind::Input && flow.source_vout == Some(0))
+            .and_then(|flow| flow.source_txid.as_deref())
+            .and_then(|id| funding_candidate(state, id))
+        {
+            if candidate.spent_height.is_none()
+                && viewed.source_id.as_deref() == Some(candidate.source)
+            {
+                candidate.spent_height = viewed.block_height;
+            }
+            return Some(candidate);
+        }
+    }
+    funding_candidate(state, txid)
+}
+
+pub(in crate::app) fn available(state: &AppState) -> bool {
+    target(state).is_some()
+}
+
+pub(in crate::app) fn start(
+    state: &mut AppState,
+    config: &Config,
+    sender: &UnboundedSender<AppEvent>,
+) {
+    let Some(candidate) = target(state) else {
         notice(
             state,
             "No confirmed funding candidate needs an offer proof search".into(),
         );
         return;
     };
+    let funding = candidate.txid.to_owned();
+    let start = candidate.height;
+    let hash = candidate.hash.to_owned();
+    let source = candidate.source.to_owned();
+    let spent_height = candidate.spent_height;
     let cursor = state
         .store
         .marketplace_searches

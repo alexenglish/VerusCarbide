@@ -210,10 +210,14 @@ def run():
             assert json.loads(rows[-1])["description"] == "Local q investigation"
             screen = terminal.key(b"\x1b[17~e")
             assert "Edit bookmark description" in screen, screen
-            assert "controls Enter save description | Esc cancel" in screen, screen
+            assert "Left/Right move cursor" in screen and "Enter save description" in screen, screen
             assert "a bookmark current object" not in screen, screen
-            terminal.key(b"!\r")
-            assert json.loads(path.read_text().splitlines()[-1])["description"].endswith("!")
+            screen = terminal.key(b"\x1b[D\x1b[D")
+            assert "Local q investigati_on" in screen, screen
+            screen = terminal.key(b"\x1b[200~!\x1b[201~")
+            assert "Local q investigati!_on" in screen, screen
+            terminal.key(b"\x1b[C\x1b[3~\x1b[F?\r")
+            assert json.loads(path.read_text().splitlines()[-1])["description"] == "Local q investigati!o?"
             terminal.key(b"x")
             terminal.key(b"n")
             assert len(path.read_text().splitlines()) == 3
@@ -339,8 +343,119 @@ def run_currency_permission():
     print("Currency bookmark and API recovery PTY checks passed.")
 
 
+def run_block_transaction():
+    servers = [daemon(VRSC), daemon(VDEX)]
+    block_hash = "c" * 64
+    # Keep the bookmarked block outside the mock daemon's dashboard window.
+    block = dict(hash=block_hash, height=1, time=1700000060, tx=[TXID], size=100)
+    transaction = dict(txid=TXID, blockhash=block_hash, height=1, blocktime=block["time"],
+                       vin=[dict(coinbase="00")], vout=[], size=10)
+    servers[1].rpc_handlers = {
+        "getblock": lambda args: block if args[0] == block_hash else
+        dict(hash="b" * 64, height=0, time=1700000000, tx=[], size=10),
+        "getrawtransaction": lambda args: transaction if args[0] == TXID else None,
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="carbide-bookmarked-transaction-") as directory:
+            root = Path(directory)
+            config = root / "config/verus-explorer-tui"
+            config.mkdir(parents=True)
+            confs = []
+            for index, server in enumerate(servers):
+                conf = root / f"daemon{index}.conf"
+                conf.write_text(f"rpcconnect=127.0.0.1\nrpcport={server.server_port}\n")
+                confs.append(conf)
+            connection = f'[[connections]]\nnetwork="mainnet"\nchain="vDEX"\nconfig_file="{confs[1]}"\n'
+            config_path = config / "config.toml"
+            config_path.write_text(connection + 'state="disabled"\n')
+            data = root / "data/verus-explorer-tui"
+            data.mkdir(parents=True)
+            bookmarks = data / "bookmarks-mainnet.jsonl"
+            saved_block = dict(version=1, system_id=VDEX, kind="block", target=block_hash,
+                               description="Bookmarked block", created_at=1700000000)
+            bookmarks.write_text(json.dumps(saved_block) + "\n")
+
+            terminal = Terminal(root, confs[0])
+            try:
+                terminal.key(b"\x1b[17~")
+                screen = terminal.key(b"\r")
+                assert "disabled daemon" in screen, screen
+                screen = terminal.key(b"1", .7)
+                assert "Block Header" in screen and "Object system: vDEX" in screen, screen
+                assert ("getrawtransaction", [TXID, 1]) not in servers[1].requests
+            finally:
+                terminal.close()
+
+            config_path.write_text(connection + 'state="enabled"\n')
+            terminal = Terminal(root, confs[0])
+            try:
+                terminal.key(b"\x1b[17~")
+                screen = terminal.key(b"\r", .5)
+                assert "Block Header" in screen, screen
+                screen = terminal.key(b"\r", .7)
+                assert "Transaction Overview" in screen and f"Txid: {TXID}" in screen, screen
+                assert ("getrawtransaction", [TXID, 1]) in servers[1].requests
+            finally:
+                terminal.close()
+
+            config_path.write_text(connection + 'state="disabled"\n')
+            before = [len(server.requests) for server in servers]
+            terminal = Terminal(root, confs[0])
+            try:
+                terminal.key(b"\x1b[17~")
+                screen = terminal.key(b"\r", .5)
+                assert "Block Header" in screen and "Object system: vDEX" in screen, screen
+                screen = terminal.key(b"\r", .7)
+                assert "Transaction Overview" in screen and f"Txid: {TXID}" in screen, screen
+                assert len(servers[1].requests) == before[1]
+                assert ("getrawtransaction", [TXID, 1]) not in servers[0].requests[before[0]:]
+            finally:
+                terminal.close()
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+
+
+def run_block_width():
+    server = daemon(VRSC)
+    try:
+        with tempfile.TemporaryDirectory(prefix="carbide-block-bookmark-") as directory:
+            root = Path(directory)
+            conf = root / "VRSC.conf"
+            conf.write_text(f"rpcconnect=127.0.0.1\nrpcport={server.server_port}\n")
+            terminal = Terminal(root, conf)
+            try:
+                terminal.key(b"/0\r", 0.8)
+                screen = terminal.key(b"B")
+                block_hash = "b" * 64
+                assert "Add bookmark" in screen and f"Target: {block_hash}" in screen, screen
+                screen = terminal.resize(58, 24)
+                target = next(line for line in screen.splitlines() if "Target: " in line)
+                assert "..." in target and block_hash not in target, screen
+                screen = terminal.resize(160, 40)
+                assert f"Target: {block_hash}" in screen, screen
+                terminal.key(b"Block example\r")
+                path = root / "data/verus-explorer-tui/bookmarks-mainnet.jsonl"
+                assert json.loads(path.read_text())["target"] == block_hash
+            finally:
+                if "Add bookmark" in terminal.screen():
+                    terminal.key(b"\x1b")
+                terminal.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 if __name__ == "__main__":
     import sys
-    if "--currency-permission-only" not in sys.argv:
-        run()
-    run_currency_permission()
+    if "--block-width-only" in sys.argv:
+        run_block_width()
+    elif "--block-transaction-only" in sys.argv:
+        run_block_transaction()
+    else:
+        if "--currency-permission-only" not in sys.argv:
+            run()
+            run_block_width()
+            run_block_transaction()
+        run_currency_permission()

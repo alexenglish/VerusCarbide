@@ -2986,7 +2986,16 @@ async fn load_dashboard_page(
 
 async fn load_block_summary(config: &Config, block: BlockId) -> Result<BlockRecord> {
     let params_json = block_params_json(&block, 1)?;
-    if let Some(raw_json) = cached_local_rpc_result(config, "getblock", &params_json).await? {
+    let mut cached = cached_local_rpc_result(config, "getblock", &params_json).await?;
+    if cached.is_none()
+        && let BlockId::Hash(hash) = &block
+    {
+        // The same block may have been cached by height.
+        cached = cached_chain_object(config, "getblock", params_json, hash)
+            .await?
+            .map(|(_, raw)| raw);
+    }
+    if let Some(raw_json) = cached {
         let summary = serde_json::from_value(raw_json.clone())
             .context("cached getblock result did not match the expected block shape")?;
         return Ok(BlockRecord {
@@ -3639,6 +3648,40 @@ async fn cached_rpc_response(
     Ok(None)
 }
 
+async fn cached_chain_object(
+    config: &Config,
+    method: &'static str,
+    params: String,
+    target: &str,
+) -> Result<Option<(String, Value)>> {
+    let path = config.cache_path.clone();
+    let system = config.chain_cache_key();
+    let target = target.to_owned();
+    tokio::task::spawn_blocking(move || {
+        Cache::open(&path)?.bookmark_response(&system, method, &params, &target)
+    })
+    .await?
+}
+
+struct LocalOutpointPrompt {
+    index: usize,
+    target: crate::world::OutpointRef,
+    lookup: Option<tokio::sync::oneshot::Receiver<Result<Option<TransactionRecord>>>>,
+}
+
+async fn lookup_cached_outpoint(config: &Config, txid: &str) -> Result<Option<TransactionRecord>> {
+    let params = json!([txid, 1]).to_string();
+    let cached = cached_chain_object(config, "getrawtransaction", params, txid).await?;
+    Ok(cached.and_then(|(source, raw)| {
+        if raw["txid"].as_str() != Some(txid) || raw["blockhash"].as_str().is_none() {
+            return None;
+        }
+        let mut record = transaction_record(txid, raw);
+        record.source_id = Some(source);
+        Some(record)
+    }))
+}
+
 #[derive(Default)]
 struct DefiPanel {
     roots: Vec<(u32, String)>,
@@ -4023,7 +4066,7 @@ fn run_loop(
     let mut pending_destination: Option<(crate::world::SystemId, String)> = None;
     let mut pending_trail: Option<crate::world::OutpointRef> = None;
     let mut pending_output_focus: HashMap<usize, crate::world::OutpointRef> = HashMap::new();
-    let mut local_permission: Option<(usize, crate::world::OutpointRef)> = None;
+    let mut local_permission: Option<LocalOutpointPrompt> = None;
     let mut source_selection = 0;
     let mut sources_open = false;
     let mut consent: Option<api_permission_ui::Prompt> = None;
@@ -4033,6 +4076,8 @@ fn run_loop(
     let mut redraw = true;
     let mut last_periodic_draw = Instant::now();
     let mut pending_input = None;
+    let mut navigation_batch = VecDeque::new();
+    let mut draining_direction = None;
     let mut input_needs_draw = false;
     let mut activity_needs_update = true;
     let mut background_cursor = 0;
@@ -4046,19 +4091,17 @@ fn run_loop(
             if job.take_resume() {
                 resume_terminal(terminal, mouse_capture)?;
                 pending_input = None;
+                navigation_batch.clear();
+                draining_direction = None;
                 redraw = true;
             }
         }
         if pending_input.is_none() && event::poll(Duration::ZERO)? {
             pending_input = Some(read_terminal_event(&timing)?);
         }
-        if pending_input
-            .as_ref()
-            .is_some_and(|(event, _)| input::quit_pressed(event))
-            && consent.is_none()
-        {
+        let entering_text = || {
             // Use the visible layer's focus, never an editor hidden beneath it.
-            let entering_text = if investigation.is_some() {
+            if consent.is_some() || investigation.is_some() {
                 false
             } else if bookmarks.open || bookmarks.editing() {
                 bookmarks.editing()
@@ -4072,17 +4115,70 @@ fn run_loop(
                 false
             } else {
                 quit_input_active(&sessions[active].state)
-            };
-            if !entering_text {
-                draw_shutdown(
-                    terminal,
-                    theme,
-                    "Finishing background work and pending cache writes…",
-                )?;
-                break;
+            }
+        };
+        if navigation_batch.is_empty()
+            && pending_input
+                .as_ref()
+                .is_some_and(|(event, _)| input::quit_pressed(event))
+            && consent.is_none()
+            && !entering_text()
+        {
+            draw_shutdown(
+                terminal,
+                theme,
+                "Finishing background work and pending cache writes…",
+            )?;
+            break;
+        }
+        if !input_needs_draw {
+            let previous_direction = draining_direction.take();
+            if let Some(direction) = pending_input
+                .as_ref()
+                .and_then(|(event, _)| input::scroll_direction(event))
+                .filter(|_| !entering_text())
+            {
+                // Keep a few steps for this frame and discard an existing repeat backlog.
+                // Leave the first different event pending for normal dispatch.
+                for _ in 0..input::NAVIGATION_SCAN_LIMIT {
+                    if let Some((event, _)) = &pending_input
+                        && input::scroll_direction(event) != Some(direction)
+                    {
+                        break;
+                    }
+                    if let Some(step) = pending_input.take()
+                        && previous_direction != Some(direction)
+                        && navigation_batch.len() < input::NAVIGATION_BATCH_STEPS
+                    {
+                        navigation_batch.push_back(step);
+                    }
+                    if !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                    pending_input = Some(read_terminal_event(&timing)?);
+                }
+                if pending_input
+                    .as_ref()
+                    .is_some_and(|(event, _)| input::scroll_direction(event) == Some(direction))
+                {
+                    draining_direction = Some(direction);
+                }
+                if navigation_batch.is_empty()
+                    && pending_input.is_some()
+                    && draining_direction.is_none()
+                {
+                    continue;
+                }
             }
         }
-        if !input_needs_draw && let Some((event, received)) = pending_input.take() {
+        let next_input = if let Some(step) = navigation_batch.pop_front() {
+            Some(step)
+        } else if !input_needs_draw && draining_direction.is_none() {
+            pending_input.take()
+        } else {
+            None
+        };
+        if let Some((event, received)) = next_input {
             timing.record("input_queue", received.elapsed());
             let _timing = timing.measure("input_dispatch");
             input_needs_draw = true;
@@ -4097,7 +4193,11 @@ fn run_loop(
             let state = &mut session.state;
             let tx = session.tx.clone();
             let size = terminal.size()?;
-            let body = main_layout(state, theme, size.into(), mouse_capture)[3];
+            let body = if bookmarks.open {
+                Rect::default()
+            } else {
+                main_layout(state, theme, size.into(), mouse_capture)[3]
+            };
             if let Event::Resize(width, height) = event {
                 // Fullscreen draw resizes and clears both buffers without querying the cursor.
                 theme.copy_values.borrow_mut().begin(false);
@@ -4105,11 +4205,14 @@ fn run_loop(
                 if let Some(panel) = &mut defi {
                     keep_defi_selection_visible(panel, &state.store, theme, area);
                 }
-                let body = main_layout(state, theme, area, mouse_capture)[3];
-                if let Screen::Witnesses(view) = &mut state.screen
+                if !bookmarks.open
+                    && let Screen::Witnesses(view) = &mut state.screen
                     && view.mode == ViewMode::Overview
                 {
-                    view.follow_selection(theme, state.unmask_identity_addresses, body);
+                    let body = main_layout(state, theme, area, mouse_capture)[3];
+                    if let Screen::Witnesses(view) = &mut state.screen {
+                        view.follow_selection(theme, state.unmask_identity_addresses, body);
+                    }
                 }
                 redraw = true;
                 continue;
@@ -4227,6 +4330,9 @@ fn run_loop(
                         sources_open = false;
                     }
                     true
+                } else if local_permission.take().is_some() {
+                    pending_notarization = None;
+                    true
                 } else if let Some(panel) = &mut defi {
                     if panel.height_input.take().is_some() {
                         // Cancel only the height entry.
@@ -4242,9 +4348,6 @@ fn run_loop(
                     } else {
                         defi = None;
                     }
-                    true
-                } else if local_permission.take().is_some() {
-                    pending_notarization = None;
                     true
                 } else if links_open {
                     links_open = false;
@@ -4269,21 +4372,23 @@ fn run_loop(
                 input::set_mouse_capture(terminal.backend_mut(), mouse_capture)?;
                 continue;
             }
-            if let Some((index, target)) = &local_permission {
-                match key.code {
-                    KeyCode::Char('1') => {
-                        pending_link = Some((target.clone(), true));
-                        local_permission = None;
+            if let Some(prompt) = &local_permission {
+                if prompt.lookup.is_none() {
+                    match key.code {
+                        KeyCode::Char('1') => {
+                            pending_link = Some((prompt.target.clone(), true));
+                            local_permission = None;
+                        }
+                        KeyCode::Char('2') => {
+                            registry.configs[prompt.index]
+                                .daemon
+                                .control
+                                .set(crate::sources::ConnectionState::Enabled);
+                            pending_link = Some((prompt.target.clone(), false));
+                            local_permission = None;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char('2') => {
-                        registry.configs[*index]
-                            .daemon
-                            .control
-                            .set(crate::sources::ConnectionState::Enabled);
-                        pending_link = Some((target.clone(), false));
-                        local_permission = None;
-                    }
-                    _ => {}
                 }
                 continue;
             }
@@ -5540,6 +5645,22 @@ fn run_loop(
                 {
                     select_previous_transaction_flow(state);
                 }
+                KeyCode::Char('[' | ']')
+                    if matches!(
+                        state.screen,
+                        Screen::Transaction {
+                            mode: ViewMode::Overview,
+                            ..
+                        }
+                    ) =>
+                {
+                    let section = if key.code == KeyCode::Char('[') {
+                        TransactionFlowKind::Input
+                    } else {
+                        TransactionFlowKind::Output
+                    };
+                    select_transaction_flow_section(state, section);
+                }
                 KeyCode::Down | KeyCode::Char('j')
                     if matches!(
                         state.screen,
@@ -5685,7 +5806,9 @@ fn run_loop(
         let _updates = timing.measure("ui_update");
         let mut backlog = false;
         redraw |= bookmarks.has_updates();
-        if let Some((bookmark, snapshot)) = bookmarks.poll() {
+        if !(foreground_turn && bookmarks.editing())
+            && let Some((bookmark, snapshot)) = bookmarks.poll()
+        {
             let index = match sessions
                 .iter()
                 .position(|s| s.config.chain.system_id.get() == Some(&bookmark.system_id))
@@ -5792,6 +5915,45 @@ fn run_loop(
             consent = None;
             redraw = true;
         }
+        let cache_result = local_permission
+            .as_mut()
+            .and_then(|prompt| prompt.lookup.as_mut())
+            .and_then(|lookup| match lookup.try_recv() {
+                Ok(result) => Some(result),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+                Err(error) => Some(Err(error.into())),
+            });
+        if let Some(result) = cache_result {
+            let mut prompt = local_permission.take().expect("completed cache lookup");
+            prompt.lookup = None;
+            let destination = &mut sessions[prompt.index];
+            match result {
+                Ok(record) => {
+                    if let Some(record) = record {
+                        destination.state.store.insert_transaction(record);
+                    }
+                    if destination
+                        .state
+                        .store
+                        .contains_transaction(&prompt.target.txid)
+                        || destination.config.daemon.control.state()
+                            != crate::sources::ConnectionState::Disabled
+                    {
+                        pending_link = Some((prompt.target, false));
+                    } else {
+                        local_permission = Some(prompt);
+                    }
+                }
+                Err(error) => {
+                    pending_notarization = None;
+                    sessions[active].state.notice = Some(TransientNotice {
+                        message: format!("Could not check the transaction cache: {error}"),
+                        until: Instant::now() + Duration::from_secs(6),
+                    });
+                }
+            }
+            redraw = true;
+        }
         if let Some((target, once)) = pending_link.take() {
             let open_trail = pending_trail.as_ref() == Some(&target);
             if let Some(index) = registry
@@ -5812,7 +5974,17 @@ fn run_loop(
                     && connection.daemon.control.state()
                         == crate::sources::ConnectionState::Disabled
                 {
-                    local_permission = Some((index, target));
+                    let config = sessions[index].config.clone();
+                    let txid = target.txid.clone();
+                    let (sender, lookup) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        let _ = sender.send(lookup_cached_outpoint(&config, &txid).await);
+                    });
+                    local_permission = Some(LocalOutpointPrompt {
+                        index,
+                        target,
+                        lookup: Some(lookup),
+                    });
                 } else {
                     pending_output_focus.insert(index, target.clone());
                     let destination = &mut sessions[index];
@@ -6074,7 +6246,7 @@ fn run_loop(
                     break;
                 }
             }
-            if event::poll(Duration::ZERO)? {
+            if pending_input.is_none() && event::poll(Duration::ZERO)? {
                 pending_input = Some(read_terminal_event(&timing)?);
                 continue;
             }
@@ -6221,7 +6393,11 @@ fn run_loop(
         let state = &mut session.state;
         let tx = session.tx.clone();
         let size = terminal.size()?;
-        let body = main_layout(state, theme, size.into(), mouse_capture)[3];
+        let body = if bookmarks.open {
+            Rect::default()
+        } else {
+            main_layout(state, theme, size.into(), mouse_capture)[3]
+        };
 
         if !foreground_turn {
             request_chain_identity_names(state, config, &tx, chain_name_requests);
@@ -6318,14 +6494,16 @@ fn run_loop(
             }
         }
 
-        redraw |= notarization_ui::drive(state, config, &registry.configs, &tx, body.height);
+        if !bookmarks.open {
+            redraw |= notarization_ui::drive(state, config, &registry.configs, &tx, body.height);
+        }
         if sources_open {
             redraw |= source_activity.poll(&config.cache_path);
             if let Some((_, modal)) = &mut zmq_setup {
                 redraw |= modal.poll(registry);
             }
         }
-        if !foreground_turn && event::poll(Duration::ZERO)? {
+        if !foreground_turn && pending_input.is_none() && event::poll(Duration::ZERO)? {
             pending_input = Some(read_terminal_event(&timing)?);
             continue;
         }
@@ -6346,13 +6524,15 @@ fn run_loop(
                     || last_periodic_draw.elapsed() >= Duration::from_millis(16))
         {
             let _timing = timing.measure("redraw");
-            clamp_scroll_positions(
-                state,
-                config,
-                theme,
-                Rect::new(0, 0, size.width, size.height),
-                mouse_capture,
-            );
+            if !bookmarks.open {
+                clamp_scroll_positions(
+                    state,
+                    config,
+                    theme,
+                    Rect::new(0, 0, size.width, size.height),
+                    mouse_capture,
+                );
+            }
             let mut dashboard_transactions = None;
             terminal.draw(|frame| {
                 let can_copy = mouse_capture
@@ -6367,7 +6547,23 @@ fn run_loop(
                     && state.cache_clear_prompt.is_none()
                     && state.peers.controls.prompt.is_none();
                 theme.copy_values.borrow_mut().begin(can_copy);
-                dashboard_transactions = render(frame, config, theme, state, mouse_capture);
+                if bookmarks.open {
+                    let area = frame.area();
+                    let header = Rect {
+                        height: area.height.min(1),
+                        ..area
+                    };
+                    render_status_bar(
+                        frame,
+                        config,
+                        theme,
+                        state,
+                        current_unix_timestamp(),
+                        header,
+                    );
+                } else {
+                    dashboard_transactions = render(frame, config, theme, state, mouse_capture);
+                }
                 if active != current {
                     let area = frame.area();
                     frame.render_widget(
@@ -6468,9 +6664,15 @@ fn run_loop(
                 if let Some(panel) = &investigation {
                     panel.render(frame, theme);
                 }
-                if let Some((index, _)) = &local_permission {
+                if let Some(prompt) = &local_permission {
                     let footer = main_layout(state, theme, frame.area(), mouse_capture)[4];
-                    render_disabled_daemon(frame, theme, &registry.configs[*index], footer);
+                    render_disabled_daemon(
+                        frame,
+                        theme,
+                        &registry.configs[prompt.index],
+                        footer,
+                        prompt.lookup.is_some(),
+                    );
                 }
                 if let Some(request) = &consent {
                     let footer = main_layout(state, theme, frame.area(), mouse_capture)[4];
@@ -8864,6 +9066,19 @@ fn request_transaction_context(
     }
 }
 
+fn request_open_transaction(
+    state: &mut AppState,
+    config: &Config,
+    tx: &UnboundedSender<AppEvent>,
+    txid: Txid,
+) {
+    if state.store.contains_transaction(&txid) {
+        request_transaction_context(state, config, tx, &txid);
+    } else if state.loading_transactions.insert(txid.clone()) {
+        spawn_transaction_loader(config.clone(), tx.clone(), vec![txid]);
+    }
+}
+
 fn marketplace_related_spenders(
     raw: &Value,
     include_spend: bool,
@@ -9985,7 +10200,7 @@ fn open_selected_address_transaction(
                 }
                 identity_evidence::EvidenceTarget::Transaction(txid) => {
                     push_screen(state, transaction_screen(txid.clone()));
-                    request_transaction_context(state, config, event_tx, &txid);
+                    request_open_transaction(state, config, event_tx, txid);
                 }
             }
             return;
@@ -10176,6 +10391,9 @@ fn replace_navigation_root(stack: &mut Vec<Screen>, current: &mut Screen, screen
 
 fn pop_screen(state: &mut AppState) {
     state.screen = state.screen_stack.pop().unwrap_or(Screen::Dashboard);
+    if matches!(state.screen, Screen::Mempool) {
+        state.mempool.needs_refresh = true;
+    }
 }
 
 enum LinkedView<'a> {
@@ -10664,7 +10882,7 @@ fn open_selected_transaction(
             notarization: None,
         },
     );
-    request_transaction_context(state, config, event_tx, &txid);
+    request_open_transaction(state, config, event_tx, txid);
 }
 
 fn select_next_transaction_flow(state: &mut AppState) {
@@ -10691,6 +10909,27 @@ fn select_previous_transaction_flow(state: &mut AppState) {
         return;
     };
     *selected_flow = selected_flow.saturating_sub(1);
+}
+
+fn select_transaction_flow_section(state: &mut AppState, section: TransactionFlowKind) {
+    let Screen::Transaction {
+        txid,
+        selected_flow,
+        ..
+    } = &mut state.screen
+    else {
+        return;
+    };
+    let Some(transaction) = state.store.transaction(txid) else {
+        return;
+    };
+    let flows = transaction_flows(&transaction.raw_json, &state.store);
+    if let Some(first) = transaction_flow_selections(&flows)
+        .iter()
+        .position(|(index, _)| flows[*index].kind == section)
+    {
+        *selected_flow = first;
+    }
 }
 
 fn open_selected_transaction_flow(
@@ -11066,32 +11305,30 @@ fn activate_json_entry(
 
     match entry.link {
         Some(JsonLink::Txid(txid)) => {
-            if state.store.contains_transaction(&txid) {
-                push_screen(
-                    state,
-                    Screen::Transaction {
-                        txid: txid.clone(),
-                        selected_flow: 0,
-                        mode: ViewMode::Json,
-                        json: JsonState::new(),
-                        notarization: None,
-                    },
-                );
-                request_transaction_context(state, config, event_tx, &txid);
-            }
+            push_screen(
+                state,
+                Screen::Transaction {
+                    txid: txid.clone(),
+                    selected_flow: 0,
+                    mode: ViewMode::Json,
+                    json: JsonState::new(),
+                    notarization: None,
+                },
+            );
+            request_open_transaction(state, config, event_tx, txid);
         }
         Some(JsonLink::BlockHash(hash)) => {
-            if state.store.contains_block(&hash) {
-                push_screen(
-                    state,
-                    Screen::Block {
-                        target: BlockTarget::Hash(hash),
-                        selected_tx: 0,
-                        mode: ViewMode::Json,
-                        json: JsonState::new(),
-                    },
-                );
-            }
+            let target = BlockTarget::Hash(hash);
+            push_screen(
+                state,
+                Screen::Block {
+                    target: target.clone(),
+                    selected_tx: 0,
+                    mode: ViewMode::Json,
+                    json: JsonState::new(),
+                },
+            );
+            request_block_detail(state, &config.noninteractive(), event_tx, target);
         }
         Some(JsonLink::Identity(identity)) => {
             push_screen(state, identity_screen(identity, None));
@@ -11419,17 +11656,14 @@ fn clamp_scroll_positions(
     }
 }
 
-fn render(
+fn render_status_bar(
     frame: &mut Frame<'_>,
     config: &Config,
     theme: &Theme,
     state: &AppState,
-    mouse_capture: bool,
-) -> Option<Range<usize>> {
-    let area = frame.area();
-    let now = current_unix_timestamp();
-    let layout = main_layout(state, theme, area, mouse_capture);
-
+    now: i64,
+    area: Rect,
+) {
     let notice = state
         .notice
         .as_ref()
@@ -11449,18 +11683,32 @@ fn render(
             theme,
             &state.tip,
             now,
-            layout[0].width,
+            area.width,
         ))
         .style(theme.header())
     };
-    frame.render_widget(header, layout[0]);
+    frame.render_widget(header, area);
     // Repaint the complete status row so stale terminal cells cannot masquerade as
     // heights or ages after width changes or terminal/multiplexer redraw glitches.
-    for x in layout[0].x..layout[0].right() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((x, layout[0].y)) {
+    for x in area.x..area.right() {
+        if let Some(cell) = frame.buffer_mut().cell_mut((x, area.y)) {
             cell.diff_option = ratatui::buffer::CellDiffOption::AlwaysUpdate;
         }
     }
+}
+
+fn render(
+    frame: &mut Frame<'_>,
+    config: &Config,
+    theme: &Theme,
+    state: &AppState,
+    mouse_capture: bool,
+) -> Option<Range<usize>> {
+    let area = frame.area();
+    let now = current_unix_timestamp();
+    let layout = main_layout(state, theme, area, mouse_capture);
+
+    render_status_bar(frame, config, theme, state, now, layout[0]);
     if state.auxiliary.is_some() {
         frame.render_widget(
             Paragraph::new(auxiliary_location_line(theme, state)).style(theme.base()),
@@ -11588,7 +11836,7 @@ fn render(
                             layout[3],
                         );
                     } else {
-                        render_missing_object(frame, theme, "Transaction", layout[3]);
+                        render_missing_transaction(frame, theme, state, txid, layout[3]);
                     }
                 } else {
                     render_transaction_view(
@@ -11859,25 +12107,38 @@ fn render_shutdown(frame: &mut Frame<'_>, theme: &Theme, message: &str) {
     );
 }
 
-fn render_disabled_daemon(frame: &mut Frame<'_>, theme: &Theme, connection: &Config, footer: Rect) {
+fn render_disabled_daemon(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    connection: &Config,
+    footer: Rect,
+    checking_cache: bool,
+) {
     let area = frame.area();
     frame
         .buffer_mut()
         .set_style(area, Style::default().add_modifier(Modifier::DIM));
     frame.render_widget(Clear, footer);
     let width = area.width.saturating_sub(2).min(76);
-    let lines = vec![
-        Line::styled(
-            format!("{} daemon is disabled", connection.chain.name),
-            Style::default().fg(theme.warning),
-        ),
-        Line::from(format!(
-            "Connect to {}:{} to load the selected transaction.",
-            connection.daemon.host, connection.daemon.port
-        )),
-        Line::default(),
-        Line::from("1 connect once | 2 enable for session | Esc cancel | q quit"),
-    ];
+    let lines = if checking_cache {
+        vec![
+            Line::from("Checking the transaction cache…"),
+            Line::from("Esc cancel | q quit"),
+        ]
+    } else {
+        vec![
+            Line::styled(
+                format!("{} daemon is disabled", connection.chain.name),
+                Style::default().fg(theme.warning),
+            ),
+            Line::from(format!(
+                "Connect to {}:{} to load the selected transaction.",
+                connection.daemon.host, connection.daemon.port
+            )),
+            Line::default(),
+            Line::from("1 connect once | 2 enable for session | Esc cancel | q quit"),
+        ]
+    };
     let body = Paragraph::new(lines)
         .style(theme.base())
         .wrap(Wrap { trim: true });
@@ -11893,7 +12154,11 @@ fn render_disabled_daemon(frame: &mut Frame<'_>, theme: &Theme, connection: &Con
         body.block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Disabled daemon ")
+                .title(if checking_cache {
+                    " Transaction "
+                } else {
+                    " Disabled daemon "
+                })
                 .border_style(theme.warning()),
         ),
         popup,
@@ -12000,7 +12265,9 @@ fn help_lines(theme: &Theme, state: &AppState, cache_path: &std::path::Path) -> 
         (
             "Transactions",
             &[
-                "b opens containing block | e searches historical offer proofs | F7 inclusion history | F8 DeFi trail | j/k selects each source transaction and address link",
+                "[ jumps to the first input | ] jumps to the first output",
+                "b opens containing block | F7 inclusion history | F8 DeFi trail | j/k selects each source transaction and address link",
+                "e searches for historical offer proof when the transaction or selected input identifies an eligible marketplace funding transaction",
             ],
         ),
         (
@@ -12960,6 +13227,15 @@ fn footer_paragraph(state: &AppState, theme: &Theme, mouse_capture: bool) -> Par
         } else {
             None
         };
+        let offer_search = state.auxiliary.is_none()
+            && matches!(
+                state.screen,
+                Screen::Transaction {
+                    mode: ViewMode::Overview,
+                    ..
+                }
+            )
+            && marketplace_trace::search::available(state);
         let views = if state.auxiliary.is_some() {
             "d dashboard | m mempool | o marketplace | ` peers"
         } else if linked_view.is_some() {
@@ -12981,6 +13257,7 @@ fn footer_paragraph(state: &AppState, theme: &Theme, mouse_capture: bool) -> Par
                     ""
                 }),
                 Span::raw(view),
+                Span::raw(if offer_search { " | e offer proof" } else { "" }),
             ]),
             Line::from(vec![
                 Span::styled("F2 sources | ", theme.link()),
@@ -13048,7 +13325,7 @@ fn control_help(screen: &Screen) -> &'static str {
             mode: ViewMode::Overview,
             ..
         } => {
-            "j/k select input/output | Enter follow | b block | F3 links | F4 witnesses | F7 inclusions | F8 DeFi trail | e offer proof | Tab JSON | Left/h back"
+            "j/k select | [ inputs | ] outputs | Enter follow | b block | F3 links | F4 witnesses | F7 inclusions | F8 DeFi trail | Tab JSON | Left/h back"
         }
         Screen::Address { .. } => {
             "j/k or arrows select identity/tx, Enter/Right/l opens, Left/h or Esc goes back"
@@ -15660,7 +15937,7 @@ fn render_transaction_view(
     area: Rect,
 ) {
     let Some(transaction) = state.store.transaction(txid) else {
-        render_missing_object(frame, theme, "Transaction", detail_header_content(area));
+        render_missing_transaction(frame, theme, state, txid, detail_header_content(area));
         return;
     };
     let raw = &transaction.raw_json;
@@ -16096,40 +16373,97 @@ fn render_transaction_flows(
     };
     let content = scroll_view::content_area(area, flows.len() > 1);
     let width = tile_content_area(content).width.max(1);
+    let output_indent = if area.width < 80 {
+        content.width.saturating_sub(24).min(3)
+    } else {
+        0
+    };
     let tiles: Vec<_> = flows
         .iter()
         .enumerate()
         .map(|(index, flow)| {
-            transaction_flow_tile(
+            let indent = if flow.kind == TransactionFlowKind::Output {
+                output_indent
+            } else {
+                0
+            };
+            let tile_width = width.saturating_sub(indent);
+            let mut tile = transaction_flow_tile(
                 &context,
                 flow,
                 (index == selected_flow).then_some(selected_link),
-                width,
-            )
-        })
-        .collect();
-    let heights: Vec<_> = tiles
-        .iter()
-        .map(|tile| {
+                tile_width,
+            );
+            if indent > 0 {
+                tile.alignment = Alignment::Left;
+            }
             let mut lines = tile.title.iter().cloned().collect::<Vec<_>>();
             lines.extend(tile.lines.iter().cloned());
-            u16::try_from(
+            let height = u16::try_from(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
-                    .line_count(width),
+                    .line_count(tile_width),
             )
             .unwrap_or(u16::MAX)
-            .saturating_add(1)
+            .saturating_add(1);
+            (tile, height, indent)
         })
         .collect();
-    let (first, last) = variable_height_visible_range(&heights, selected_flow, area.height);
+    let heights: Vec<_> = tiles.iter().map(|(_, height, _)| *height).collect();
+    let (mut first, mut last) = variable_height_visible_range(&heights, selected_flow, area.height);
+    let cue_height = u16::from(area.height > 1 && last < flows.len());
+    let tiles_height = area.height - cue_height;
+    if cue_height > 0 {
+        // Reserve the cue even if shrinking the viewport shifts which earlier tiles fit.
+        (first, last) =
+            variable_height_visible_range(&heights[..last], selected_flow, tiles_height);
+    }
     let rows = Layout::vertical(heights[first..last].iter().copied().map(Constraint::Length))
-        .split(content);
-    for (row, tile) in rows
+        .split(Rect {
+            height: tiles_height,
+            ..content
+        });
+    for (row, (tile, _, indent)) in rows
         .iter()
         .zip(tiles.into_iter().skip(first).take(last - first))
     {
-        render_summary_tile(frame, context.theme, tile, *row);
+        render_summary_tile(
+            frame,
+            context.theme,
+            tile,
+            Rect {
+                x: row.x + indent,
+                width: row.width - indent,
+                ..*row
+            },
+        );
+    }
+    if cue_height > 0 {
+        let hidden = &flows[last..];
+        let inputs = hidden
+            .iter()
+            .filter(|flow| flow.kind == TransactionFlowKind::Input)
+            .count();
+        let outputs = hidden.len() - inputs;
+        let input_word = if inputs == 1 { "input" } else { "inputs" };
+        let output_word = if outputs == 1 { "output" } else { "outputs" };
+        let counts = match (inputs, outputs) {
+            (0, _) => format!("{outputs} more {output_word}"),
+            (_, 0) => format!("{inputs} more {input_word}"),
+            _ => format!("{inputs} {input_word} · {outputs} {output_word}"),
+        };
+        frame.render_widget(
+            Line::styled(
+                format!("{} {counts} below", context.theme.glyph("↓", "v")),
+                context.theme.muted(),
+            ),
+            Rect::new(
+                content.x,
+                content.y + tiles_height,
+                content.width,
+                cue_height,
+            ),
+        );
     }
     scroll_view::render(frame, context.theme, area, flows.len(), first, last - first);
 }
@@ -17673,24 +18007,51 @@ fn render_address_activity(
         .iter()
         .filter(|txid| state.store.contains_transaction(txid))
         .count();
+    let legend = Paragraph::new(Line::from(vec![
+        Span::styled("Outputs  ", theme.muted()),
+        address_output_marker(theme, false, Some(true)),
+        Span::raw("\u{a0}Unspent  "),
+        address_output_marker(theme, false, Some(false)),
+        Span::raw("\u{a0}Spent  "),
+        address_output_marker(theme, false, None),
+        Span::raw("\u{a0}Unknown  "),
+        address_output_marker(theme, true, None),
+        Span::raw("\u{a0}Shielded"),
+    ]))
+    .style(theme.base())
+    .wrap(Wrap { trim: true });
+    let legend_height = if listed_count == 0 || area.width == 0 {
+        0
+    } else {
+        (legend.line_count(content.width.max(1)) as u16).min(
+            area.height
+                .saturating_sub(1 + ADDRESS_TRANSACTION_TILE_MIN_HEIGHT),
+        )
+    };
+    let heading_height = SECTION_HEADING_HEIGHT.max(1 + legend_height);
     let mut tile_heights = vec![None; listed_count];
-    let available_height = area.height.saturating_sub(SECTION_HEADING_HEIGHT);
-    let (first, last) = visible_range_by_height(
-        listed_count,
-        selected_tx.unwrap_or_default(),
-        available_height,
-        |index| {
-            *tile_heights[index].get_or_insert_with(|| {
-                state
-                    .store
-                    .transaction(&record.transaction_ids[index])
-                    .map(|transaction| {
-                        address_transaction_tile_height(transaction, &state.store, content.width)
-                    })
-                    .unwrap_or(ADDRESS_TRANSACTION_TILE_MIN_HEIGHT)
-            })
-        },
-    );
+    let available_height = area.height.saturating_sub(heading_height);
+    let selected = selected_tx.unwrap_or_default();
+    let mut height_at = |index: usize| {
+        *tile_heights[index].get_or_insert_with(|| {
+            state
+                .store
+                .transaction(&record.transaction_ids[index])
+                .map(|transaction| {
+                    address_transaction_tile_height(transaction, &state.store, content.width)
+                })
+                .unwrap_or(ADDRESS_TRANSACTION_TILE_MIN_HEIGHT)
+        })
+    };
+    let (mut first, mut last) =
+        visible_range_by_height(listed_count, selected, available_height, &mut height_at);
+    let cue_height = u16::from(available_height > 0 && last < listed_count);
+    let tiles_height = available_height - cue_height;
+    if cue_height > 0 {
+        // Keep the cue for this viewport even if reserving a row changes which
+        // earlier tiles fit around the selection.
+        (first, last) = visible_range_by_height(last, selected, tiles_height, height_at);
+    }
     let heading_label = if !record.history_complete && listed_count == 0 {
         format!("0 recent ({})", address_history_status(state, address))
     } else if !record.history_complete {
@@ -17723,9 +18084,15 @@ fn render_address_activity(
         .style(theme.base()),
         Rect { height: 1, ..area },
     );
+    if legend_height > 0 {
+        frame.render_widget(
+            legend,
+            Rect::new(area.x, area.y + 1, content.width, legend_height),
+        );
+    }
     let inner = Rect {
-        y: area.y.saturating_add(SECTION_HEADING_HEIGHT),
-        height: area.height.saturating_sub(SECTION_HEADING_HEIGHT),
+        y: area.y.saturating_add(heading_height),
+        height: available_height,
         ..area
     };
     if listed_count == 0 {
@@ -17757,6 +18124,7 @@ fn render_address_activity(
         )
         .split(Rect {
             width: content.width,
+            height: tiles_height,
             ..inner
         });
     let native_currency = native_currency_name(config, &state.store);
@@ -17789,6 +18157,14 @@ fn render_address_activity(
                 *row,
             );
         }
+    }
+    if cue_height > 0 {
+        let remaining = listed_count - last;
+        let message = format!("{} {remaining} more below", theme.glyph("↓", "v"));
+        frame.render_widget(
+            Line::styled(message, theme.muted()),
+            Rect::new(inner.x, inner.y + tiles_height, content.width, cue_height),
+        );
     }
     scroll_view::render(frame, theme, inner, listed_count, first, last - first);
 }
@@ -18102,6 +18478,19 @@ fn render_address_flow_column(
     frame.render_widget(tile_paragraph(theme, selected, lines), area);
 }
 
+fn address_output_marker(theme: &Theme, private: bool, unspent: Option<bool>) -> Span<'static> {
+    let (glyph, style) = if private {
+        (theme.glyph("◆", "#"), private_flow_style(theme))
+    } else {
+        match unspent {
+            Some(true) => (theme.glyph("●", "+"), theme.positive()),
+            Some(false) => (theme.glyph("×", "x"), theme.negative()),
+            None => (theme.glyph("…", "?"), theme.muted()),
+        }
+    };
+    Span::styled(glyph, style)
+}
+
 fn address_flow_line(
     theme: &Theme,
     store: &ObjectStore,
@@ -18112,20 +18501,13 @@ fn address_flow_line(
 ) -> Line<'static> {
     let mut spans = Vec::new();
     if output {
-        let (glyph, status_style) = if flow.private {
-            (theme.glyph("◆", "#"), private_flow_style(theme))
-        } else {
-            match flow
-                .outpoint
-                .as_ref()
-                .and_then(|outpoint| store.output_unspent.get(outpoint))
-            {
-                Some(true) => (theme.glyph("●", "+"), theme.positive()),
-                Some(false) => (theme.glyph("×", "x"), theme.negative()),
-                None => (theme.glyph("…", "?"), theme.muted()),
-            }
-        };
-        spans.push(Span::styled(format!("{glyph} "), status_style));
+        let unspent = flow
+            .outpoint
+            .as_ref()
+            .and_then(|outpoint| store.output_unspent.get(outpoint))
+            .copied();
+        spans.push(address_output_marker(theme, flow.private, unspent));
+        spans.push(Span::raw(" "));
     }
     spans.push(Span::styled(format!("#{} ", flow.index), theme.muted()));
     if flow.coinbase {
@@ -18549,6 +18931,34 @@ fn render_missing_object(frame: &mut Frame<'_>, theme: &Theme, title: &str, area
     ])
     .style(theme.negative());
     frame.render_widget(missing, area);
+}
+
+fn render_missing_transaction(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    state: &AppState,
+    txid: &str,
+    area: Rect,
+) {
+    let (message, style) = if state.loading_transactions.contains(txid) {
+        ("Loading transaction details…", theme.muted())
+    } else if state.transaction_retry_after.contains_key(txid) {
+        (
+            "Transaction details could not be loaded from the cache or enabled sources. Reopen the transaction to retry.",
+            theme.negative(),
+        )
+    } else {
+        render_missing_object(frame, theme, "Transaction", area);
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled("Transaction", theme.focused()),
+            Line::styled(message, style),
+        ])
+        .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -20872,6 +21282,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_and_json_navigation_load_explicit_references_from_disk() {
+        let mut config = regression_config();
+        config.cache_path =
+            std::env::temp_dir().join(format!("carbide-link-cache-{}.sqlite3", std::process::id()));
+        let txid = "a".repeat(64);
+        let block_hash = "b".repeat(64);
+        let cache = Cache::open(&config.cache_path).unwrap();
+        for (method, params, result) in [
+            (
+                "getrawtransaction",
+                json!([txid, 1]),
+                json!({"txid":txid,"blockhash":block_hash,"blocktime":123,"height":2,"vin":[],"vout":[]}),
+            ),
+            (
+                "getblock",
+                json!(["2", 1]),
+                json!({"hash":block_hash,"height":2,"time":123,"confirmations":1,"tx":[]}),
+            ),
+        ] {
+            cache
+                .put_raw_rpc(
+                    &config.daemon_cache_key(),
+                    &config.chain_cache_key(),
+                    method,
+                    &params.to_string(),
+                    &json!({"result":result,"error":null}).to_string(),
+                )
+                .unwrap();
+        }
+        let mut state = regression_state();
+        let identity = "i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV";
+        let mut version = test_identity_version(identity, "VRSC@", 2);
+        version.raw_json["txid"] = json!(txid);
+        let evidence_index = identity_header_item_count(&version);
+        state.store.insert_identity_version(identity, version);
+        state.store.identity_evidence.insert(
+            identity.into(),
+            (
+                2,
+                identity_evidence::IdentityEvidence {
+                    links: vec![identity_evidence::EvidenceLink {
+                        label: "Registration".into(),
+                        detail: String::new(),
+                        target: identity_evidence::EvidenceTarget::Transaction(txid.clone()),
+                        source: String::new(),
+                    }],
+                    ..Default::default()
+                },
+            ),
+        );
+        state.screen = identity_screen(identity.into(), None);
+        if let Screen::Identity {
+            selected_primary_address,
+            ..
+        } = &mut state.screen
+        {
+            *selected_primary_address = Some(evidence_index);
+        }
+        let (tx, mut rx) = unbounded_channel();
+        open_selected_address_transaction(&mut state, &config, &tx);
+        handle_app_event(
+            &mut state,
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(state.store.contains_transaction(&txid));
+
+        state.store.transactions_by_txid.remove(&txid);
+        state.screen = identity_screen(identity.into(), None);
+        toggle_view_mode(&mut state);
+        let row = current_json_entries(&state)
+            .unwrap()
+            .iter()
+            .position(|entry| entry.link == Some(JsonLink::Txid(txid.clone())))
+            .unwrap();
+        current_json_state_mut(&mut state).unwrap().cursor = row;
+        activate_json_entry(&mut state, &config, &tx);
+        handle_app_event(
+            &mut state,
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(current_json_document(&state).unwrap().title.contains(&txid));
+
+        let row = current_json_entries(&state)
+            .unwrap()
+            .iter()
+            .position(|entry| entry.link == Some(JsonLink::BlockHash(block_hash.clone())))
+            .unwrap();
+        current_json_state_mut(&mut state).unwrap().cursor = row;
+        activate_json_entry(&mut state, &config, &tx);
+        handle_app_event(
+            &mut state,
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(current_json_document(&state).unwrap().title, "block 2");
+    }
+
+    #[tokio::test]
     async fn transaction_loader_uses_persistent_cache_before_rpc() {
         let cache_path = std::env::temp_dir().join(format!(
             "verus-explorer-cache-first-{}.sqlite3",
@@ -22721,6 +23237,53 @@ mod tests {
         let record = store.address(&address).expect("address index inserted");
         assert_eq!(record.transaction_ids[0], newest);
         assert!(store.transaction(&record.transaction_ids[0]).is_none());
+
+        let mut state = regression_state();
+        state.store = store;
+        let config = regression_config();
+        let theme = Theme::desert(crate::cli::EmojiMode::Off);
+        for width in [38, 80] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, 14)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_address_activity(
+                        frame,
+                        &config,
+                        &theme,
+                        &state,
+                        &address,
+                        Some(0),
+                        frame.area(),
+                    );
+                })
+                .unwrap();
+            let screen = terminal.backend().to_string().replace('\u{a0}', " ");
+            for entry in ["+ Unspent", "x Spent", "? Unknown", "# Shielded", "newest"] {
+                assert!(screen.contains(entry), "{screen}");
+            }
+        }
+        for (height, selected, more_below) in [(7, 0, true), (5, 0, true), (5, 1, false)] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_address_activity(
+                        frame,
+                        &config,
+                        &theme,
+                        &state,
+                        &address,
+                        Some(selected),
+                        frame.area(),
+                    );
+                })
+                .unwrap();
+            let screen = terminal.backend().to_string();
+            assert_eq!(screen.contains("v 1 more below"), more_below, "{screen}");
+            let selected_id = &state.store.address(&address).unwrap().transaction_ids[selected];
+            assert!(screen.contains(selected_id), "{screen}");
+        }
     }
 
     #[tokio::test]

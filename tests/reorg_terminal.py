@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from bookmarks_terminal import Terminal, VRSC
+from bookmarks_terminal import Terminal, VRSC, daemon
 
 def block(number, height, parent=None):
     return dict(hash="a"+f"{number:063x}", height=height, previousblockhash=parent,
@@ -204,5 +204,73 @@ def run():
         server.server_close()
     print("Reorg PTY checks passed: incomplete walk, atomic replacement, open orphan, branch navigation, active counterpart, restart, inclusion history, fork selection, Back navigation and SQLite integrity.")
 
+def run_stale_dashboard():
+    server = daemon(VRSC)
+    tip = 0
+    release_intermediate = threading.Event()
+    txid = "d" * 64
+    headers_requested = []
+
+    def block_hash(height):
+        return f"{height + 1:064x}"
+
+    def get_block(args):
+        height = int(args[0], 16) - 1 if len(str(args[0])) == 64 else int(args[0])
+        result = dict(height=height, hash=block_hash(height), time=1700000000 + height * 60,
+                      tx=[txid] if height else [], size=200)
+        if height:
+            result["previousblockhash"] = block_hash(height - 1)
+        return result
+
+    def get_header(args):
+        result = get_block(args)
+        headers_requested.append(result["height"])
+        if 0 < result["height"] <= tip - 100:
+            release_intermediate.wait(12)
+        return result
+
+    server.rpc_handlers = {
+        "getinfo": lambda _: dict(chainid=VRSC, testnet=False, blocks=tip, longestchain=tip),
+        "getblockchaininfo": lambda _: dict(blocks=tip, bestblockhash=block_hash(tip)),
+        "getblockhash": lambda args: block_hash(int(args[0])),
+        "getblockheader": get_header,
+        "getblock": get_block,
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="carbide-stale-dashboard-") as directory:
+            root = Path(directory)
+            conf = root / "VRSC.conf"
+            conf.write_text(f"rpcconnect=127.0.0.1\nrpcport={server.server_port}\n")
+            terminal = Terminal(root, conf)
+            try:
+                wait(terminal, lambda: "Recent Blocks 1-1 of 1" in terminal.screen())
+            finally:
+                terminal.close()
+
+            tip = 1500
+            headers_requested.clear()
+            terminal = Terminal(root, conf)
+            try:
+                deadline = time.monotonic() + 6
+                while "dddddd...dddddd" not in terminal.read(0.1) and time.monotonic() < deadline:
+                    if any(0 < height <= tip - 100 for height in headers_requested):
+                        break
+                assert "dddddd...dddddd" in terminal.screen(), (headers_requested[-5:], terminal.screen())
+                assert len(headers_requested) <= 100, headers_requested
+                assert any(method == "getblockhash" and int(args[0]) == 0
+                           for method, args in server.requests), server.requests
+            finally:
+                release_intermediate.set()
+                terminal.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("Stale-checkpoint PTY check passed: a long same-chain gap does not block the dashboard.")
+
+
 if __name__ == "__main__":
-    run()
+    import sys
+
+    if "--stale-dashboard-only" not in sys.argv:
+        run()
+    run_stale_dashboard()

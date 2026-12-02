@@ -68,9 +68,13 @@ require an exact observing-block match even though branch ancestry is now tracke
 One reconciler runs serially with each local daemon's dashboard poller, respecting
 enabled/monitored state and existing RPC limits. It never falls back to an API.
 It observes `getblockchaininfo`, walks hash-keyed headers, and rechecks the tip
-before committing. Normal advances attach missing descendants; mismatches walk
-both branches to their common ancestor without a fixed depth cutoff. Walks yield
-between batches, check source state, and reuse persisted headers on retries.
+before committing. Short advances attach missing descendants. After a gap of
+more than 100 blocks, the daemon can verify that the saved checkpoint is still
+active at its height. The reconciler then attaches the recent 100 headers and
+leaves intermediate heights for targeted validation. If the checkpoint cannot
+be verified, the reconciler walks both branches to their common ancestor without
+a fixed depth cutoff. Walks yield between batches, check source state, and
+reuse persisted headers on retries.
 
 Initial coverage is the latest 100 blocks. Opening older blocks or transactions
 queues targeted height validation against the same daemon, bracketed by matching

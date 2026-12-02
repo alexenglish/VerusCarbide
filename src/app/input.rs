@@ -1,5 +1,21 @@
 //! Normalize navigation events once, before dispatch to any screen or overlay.
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+
+pub(super) const NAVIGATION_BATCH_STEPS: usize = 4;
+pub(super) const NAVIGATION_SCAN_LIMIT: usize = 128;
+
+/// Only unmodified keyboard steps can belong to a buffered run of navigation.
+pub(super) fn scroll_direction(event: &Event) -> Option<KeyCode> {
+    let Event::Key(key) = event else { return None };
+    if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::NONE {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => Some(KeyCode::Up),
+        KeyCode::Down | KeyCode::Char('j') => Some(KeyCode::Down),
+        _ => None,
+    }
+}
 
 pub(super) fn quit_pressed(event: &Event) -> bool {
     matches!(event, Event::Key(key) if key.code == KeyCode::Char('q') && key.kind == KeyEventKind::Press)

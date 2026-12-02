@@ -233,6 +233,18 @@ def run(topics, split=False):
                     state["mempool"][third_txid] = dict(size=len(third_raw), height=1, time=int(time.time()))
                     terminal.key(b"\x1b[15~")  # F5
                     wait(terminal, lambda: third_txid[:6] in terminal.screen() and "Transactions 3" in terminal.screen())
+                    terminal.key(b"\r")
+                    wait(terminal, lambda: "Transaction Overview" in terminal.screen())
+                    state["mempool"] = {}
+                    before = server.calls.count("getrawmempool")
+                    terminal.key(b"h")
+                    deadline = time.monotonic() + 3
+                    while "Mempool is empty" not in terminal.read(0.1) and time.monotonic() < deadline:
+                        pass
+                    assert "Mempool is empty" in terminal.screen(), terminal.screen()
+                    assert server.calls.count("getrawmempool") == before + 1, server.requests
+                    terminal.read(2.1)
+                    assert server.calls.count("getrawmempool") == before + 1, server.requests
                 if len(topics) == 4:
                     # Leave a stale snapshot in the mock while the block arrives.
                     # Confirmation must remove the item before the daemon snapshot catches up.

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+const RECENT_HEADER_LIMIT: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub hash: String,
@@ -76,7 +78,7 @@ where
             break Some(new);
         }
         // Bootstrap is bounded; a detected mismatch is never truncated by depth.
-        if previous.is_none() && (attached.len() == 99 || new.height == 0) {
+        if previous.is_none() && (attached.len() + 1 == RECENT_HEADER_LIMIT || new.height == 0) {
             attached.push(new);
             break None;
         }
@@ -200,6 +202,37 @@ impl Reconciler {
         Ok(header)
     }
 
+    async fn plan_from_checkpoint(&self, tip: Header) -> Result<Change> {
+        let Some(checkpoint) = self.state.tip().filter(|checkpoint| {
+            tip.height.saturating_sub(checkpoint.height) > RECENT_HEADER_LIMIT as u64
+        }) else {
+            return plan(&self.state, tip, |hash| self.header(hash)).await;
+        };
+
+        // A matching block at the saved height proves the known branch is
+        // still active. Only certify the recent window and any requested
+        // historical heights. A missing or different anchor takes the full walk.
+        let same_branch = self
+            .client
+            .call_with_raw::<Value>("getblockhash", &[json!(checkpoint.height)])
+            .await
+            .is_ok_and(|output| output.result.as_str() == Some(checkpoint.hash.as_str()));
+        if !same_branch {
+            return plan(&self.state, tip, |hash| self.header(hash)).await;
+        }
+
+        let mut change = plan(&State::default(), tip, |hash| self.header(hash)).await?;
+        let mut state = self.state.clone();
+        state.revision += 1;
+        state.canonical.append(&mut change.state.canonical);
+        for header in &change.attached {
+            state.detached.remove(&header.hash);
+        }
+        change.state = state;
+        change.ancestor = Some(checkpoint.clone());
+        Ok(change)
+    }
+
     pub async fn reconcile(&mut self, started: impl FnOnce()) -> Result<Change> {
         if self.epoch != self.cache.epoch() {
             self.state = self
@@ -226,7 +259,7 @@ impl Reconciler {
             before.result["blocks"].as_u64() == Some(tip.height),
             "tip height mismatch"
         );
-        let mut change = plan(&self.state, tip, |hash| self.header(hash)).await?;
+        let mut change = self.plan_from_checkpoint(tip).await?;
         let requested: Vec<_> = self
             .config
             .daemon
