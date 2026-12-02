@@ -283,7 +283,7 @@ def run_dashboard():
         'getblockchaininfo': lambda _: dict(blocks=reported_tip, bestblockhash=blocks[reported_tip]['hash']),
         'getblockhash': lambda args: blocks[int(args[0])]['hash'],
         'getblock': block_with_delayed_history,
-        'getblockheader': block,
+        'getblockheader': lambda args: {key: value for key, value in block(args).items() if key != 'tx'},
         'getrawtransaction': transaction,
     }
     try:

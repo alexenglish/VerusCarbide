@@ -347,7 +347,7 @@ def run_block_transaction():
     servers = [daemon(VRSC), daemon(VDEX)]
     block_hash = "c" * 64
     # Keep the bookmarked block outside the mock daemon's dashboard window.
-    block = dict(hash=block_hash, height=1, time=1700000060, tx=[TXID], size=100)
+    block = dict(hash=block_hash, height=1, time=1700000060, tx=[TXID, "d" * 64], size=100)
     transaction = dict(txid=TXID, blockhash=block_hash, height=1, blocktime=block["time"],
                        vin=[dict(coinbase="00")], vout=[], size=10)
     servers[1].rpc_handlers = {
@@ -405,6 +405,8 @@ def run_block_transaction():
                 terminal.key(b"\x1b[17~")
                 screen = terminal.key(b"\r", .5)
                 assert "Block Header" in screen and "Object system: vDEX" in screen, screen
+                assert "Inputs 1: Coinbase" in screen and "partial transaction details" in screen, screen
+                assert "Inputs/outputs not cached" in screen and "Inputs/outputs loading" not in screen, screen
                 screen = terminal.key(b"\r", .7)
                 assert "Transaction Overview" in screen and f"Txid: {TXID}" in screen, screen
                 assert len(servers[1].requests) == before[1]

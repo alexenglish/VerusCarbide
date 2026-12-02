@@ -145,7 +145,10 @@ def run(identity_only=False):
                 footer = terminal.screen().splitlines()
                 view_controls = next(index for index, line in enumerate(footer) if line.startswith('controls '))
                 assert 'F2 sources' not in footer[view_controls]
-                assert 'F2 sources' in footer[view_controls + 1] and 'F6 bookmarks' in footer[view_controls + 1]
+                global_keys = ' '.join(' '.join(footer[view_controls + 1:]).split())
+                assert global_keys.startswith('F1/? help | / search | d dashboard')
+                assert global_keys.index('F2 sources') < global_keys.index('F6 bookmarks') < global_keys.index('Mouse:')
+                assert global_keys.endswith('Shift-I names/IDs | Shift-D dates | Mouse: scroll/copy (Shift-M) | q quit')
                 assert str(conf) not in terminal.screen()
                 assert b'\x1b[?2004h' in terminal.captured, 'Bracketed paste not enabled'
                 terminal.key(b'M', .2)

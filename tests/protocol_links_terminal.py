@@ -86,6 +86,8 @@ def run():
                 source.txs[imported['txid']] = imported
                 terminal.key(b'/'+imported['txid'].encode()+b'\r', .5)
                 wait(terminal, imported['txid'])
+                controls = ' '.join(terminal.screen().split())
+                assert 'F3 links' in controls and 'F8 DeFi trail' in controls and 'F4 witnesses' not in controls, controls
                 terminal.key(b'\x1bOQ')
                 wait(terminal, 'Sources')
                 terminal.key(b'\x1bORj\r')
@@ -99,6 +101,7 @@ def run():
                            for line in terminal.screen().splitlines()), terminal.screen()
                 terminal.key(b'l', .5)
                 wait(terminal, EXPORT)
+                assert 'F3 links' in ' '.join(terminal.screen().split()), terminal.screen()
                 terminal.key(b'\x1b', .25)
                 wait(terminal, imported['txid'])
                 terminal.key(b'\x1b[F\r', .5)
@@ -175,6 +178,18 @@ def run():
                 terminal.key(b'\x1b')
                 wait(terminal, 'Txid: ' + data_txid)
 
+                ordinary = '7' * 64
+                source.txs[ordinary] = dict(txid=ordinary, vin=[], vout=[dict(n=0, valueSat=1, scriptPubKey={})])
+                terminal.key(b'/' + ordinary.encode() + b'\r', .5)
+                wait(terminal, 'Txid: ' + ordinary)
+                controls = ' '.join(terminal.screen().split())
+                assert all(key not in controls for key in ('F3 links', 'F4 witnesses', 'F8 DeFi trail')), controls
+                witness = '8' * 64
+                source.txs[witness] = dict(txid=witness, vin=[], vout=[dict(n=0, valueSat=0, scriptPubKey=dict(notaryevidence={}))])
+                terminal.key(b'/' + witness.encode() + b'\r', .5)
+                wait(terminal, 'Txid: ' + witness)
+                controls = ' '.join(terminal.screen().split())
+                assert 'F4 witnesses' in controls and 'F8 DeFi trail' not in controls, controls
                 assert 'Allow API' not in terminal.screen(), terminal.screen()
             finally:
                 terminal.close()

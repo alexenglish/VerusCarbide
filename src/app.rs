@@ -228,8 +228,19 @@ struct CurrencyDefinitionRecord {
     definition_json: Value,
 }
 
+#[derive(Debug, Clone)]
+struct TransactionActions {
+    txid: Txid,
+    system: crate::world::SystemId,
+    prepared: Arc<PreparedTransaction>,
+    links: bool,
+    witnesses: bool,
+    defi: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ObjectStore {
+    transaction_actions: Option<TransactionActions>,
     workspace_system: Option<crate::world::SystemId>,
     stale_identities: HashSet<String>,
     transaction_inclusions: HashMap<Txid, HashSet<BlockHash>>,
@@ -895,6 +906,7 @@ struct SummaryTile {
 }
 
 struct TransactionTileContext<'a> {
+    loading: bool,
     currency: &'a str,
     store: &'a ObjectStore,
     block_time: u64,
@@ -2112,11 +2124,21 @@ fn spawn_block_loader(
 }
 
 fn spawn_transaction_loader(config: Config, tx: UnboundedSender<AppEvent>, requested: Vec<Txid>) {
+    spawn_transaction_batch(config, tx, requested, false);
+}
+
+fn spawn_transaction_batch(
+    config: Config,
+    tx: UnboundedSender<AppEvent>,
+    requested: Vec<Txid>,
+    cache_only: bool,
+) {
     let tx = revision_sender(&config, tx);
     tokio::spawn(async move {
         for requested in requested.chunks(TRANSACTION_LOAD_BATCH_SIZE) {
             let requested = requested.to_vec();
-            let (records, failed) = load_transactions_bounded(&config, &requested).await;
+            let (records, failed) =
+                load_transactions_bounded(&config, &requested, cache_only).await;
             for record in records {
                 if tx
                     .send(AppEvent::Transactions {
@@ -3091,6 +3113,7 @@ async fn load_transactions(config: &Config, txids: &[Txid]) -> Vec<TransactionRe
 async fn load_transactions_bounded(
     config: &Config,
     txids: &[Txid],
+    cache_only: bool,
 ) -> (Vec<TransactionRecord>, Vec<Txid>) {
     let config = &config.noninteractive();
     let mut pending = txids.iter().cloned().collect::<VecDeque<_>>();
@@ -3103,7 +3126,15 @@ async fn load_transactions_bounded(
                 break;
             };
             let config = config.clone();
-            tasks.spawn(async move { load_transaction(&config, &txid).await });
+            tasks.spawn(async move {
+                if cache_only {
+                    cached_transaction(&config, &txid)
+                        .await?
+                        .context("Transaction not cached")
+                } else {
+                    load_transaction(&config, &txid).await
+                }
+            });
         }
         let Some(result) = tasks.join_next().await else {
             break;
@@ -3265,18 +3296,35 @@ fn utxo_outpoint(utxo: &Value) -> Option<OutPoint> {
     Some(OutPoint { txid, index })
 }
 
-async fn load_transaction(config: &Config, txid: &str) -> Result<TransactionRecord> {
-    let params_json = serde_json::to_string(&[json!(txid), json!(1)])
-        .expect("serializing getrawtransaction parameters cannot fail");
-    if let Some((raw_json, source)) =
-        cached_rpc_response(config, "getrawtransaction", &params_json).await?
-    {
-        // A mempool response has no stable inclusion context and must be queried live.
-        if raw_json.get("blockhash").and_then(Value::as_str).is_some() {
-            let mut record = transaction_record(txid, raw_json);
-            record.source_id = Some(source);
-            return Ok(hydrate_transaction_block_context(config, record, false).await);
+async fn cached_transaction(config: &Config, txid: &str) -> Result<Option<TransactionRecord>> {
+    let params = json!([txid, 1]).to_string();
+    let cache = Cache::open(&config.cache_path)?;
+    let system = config.chain_cache_key();
+    let confirmed = |raw: Value, source: String| {
+        if raw["txid"].as_str() != Some(txid) || raw["blockhash"].as_str().is_none_or(str::is_empty)
+        {
+            return None;
         }
+        let mut record = transaction_record(txid, raw);
+        record.source_id = Some(source);
+        Some(record)
+    };
+    for source in configured_cache_sources(config) {
+        if let Some(response) = cache
+            .raw_rpc_response_async(&source, &system, "getrawtransaction", &params)
+            .await?
+            && let Some(record) = confirmed(rpc_result_value(&response)?, source)
+        {
+            return Ok(Some(record));
+        }
+    }
+    let observation = cached_chain_object(config, "getrawtransaction", params, txid).await?;
+    Ok(observation.and_then(|(source, raw)| confirmed(raw, source)))
+}
+
+async fn load_transaction(config: &Config, txid: &str) -> Result<TransactionRecord> {
+    if let Some(record) = cached_transaction(config, txid).await? {
+        return Ok(hydrate_transaction_block_context(config, record, false).await);
     }
     fetch_transaction(config, txid).await
 }
@@ -3622,12 +3670,7 @@ async fn cached_local_rpc_result(
         .map(|(value, _)| value))
 }
 
-async fn cached_rpc_response(
-    config: &Config,
-    method: &str,
-    params_json: &str,
-) -> Result<Option<(Value, String)>> {
-    let cache = Cache::open(&config.cache_path)?;
+fn configured_cache_sources(config: &Config) -> Vec<String> {
     let mut sources = vec![config.daemon_cache_key()];
     sources.extend(
         config
@@ -3637,7 +3680,16 @@ async fn cached_rpc_response(
             .iter()
             .map(|endpoint| crate::rpc::source_id("public-api", &endpoint.url)),
     );
-    for source in sources {
+    sources
+}
+
+async fn cached_rpc_response(
+    config: &Config,
+    method: &str,
+    params_json: &str,
+) -> Result<Option<(Value, String)>> {
+    let cache = Cache::open(&config.cache_path)?;
+    for source in configured_cache_sources(config) {
         if let Some(response) = cache
             .raw_rpc_response_async(&source, &config.chain_cache_key(), method, params_json)
             .await?
@@ -3667,19 +3719,6 @@ struct LocalOutpointPrompt {
     index: usize,
     target: crate::world::OutpointRef,
     lookup: Option<tokio::sync::oneshot::Receiver<Result<Option<TransactionRecord>>>>,
-}
-
-async fn lookup_cached_outpoint(config: &Config, txid: &str) -> Result<Option<TransactionRecord>> {
-    let params = json!([txid, 1]).to_string();
-    let cached = cached_chain_object(config, "getrawtransaction", params, txid).await?;
-    Ok(cached.and_then(|(source, raw)| {
-        if raw["txid"].as_str() != Some(txid) || raw["blockhash"].as_str().is_none() {
-            return None;
-        }
-        let mut record = transaction_record(txid, raw);
-        record.source_id = Some(source);
-        Some(record)
-    }))
 }
 
 #[derive(Default)]
@@ -5081,19 +5120,7 @@ fn run_loop(
                 links_open = true;
                 link_selection = 0;
                 source_message.clear();
-                let txid = txid.clone();
-                let config = config.clone();
-                let sender = tx.clone();
-                tokio::spawn(async move {
-                    let result = match Cache::open(&config.cache_path) {
-                        Ok(cache) => cache
-                            .reverse_links(config.chain_cache_key(), txid.clone())
-                            .await
-                            .map_err(|e| e.to_string()),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    let _ = sender.send(AppEvent::StoredRelationships { txid, result });
-                });
+                request_stored_relationships(config, &tx, txid, true);
                 continue;
             }
             if key.code == KeyCode::F(2) {
@@ -5555,11 +5582,7 @@ fn run_loop(
                         {
                             let txid = entry.txid.clone();
                             push_screen(state, transaction_screen(txid.clone()));
-                            if state.store.contains_transaction(&txid) {
-                                request_transaction_context(state, config, &tx, &txid);
-                            } else if state.loading_transactions.insert(txid.clone()) {
-                                spawn_transaction_loader(config.clone(), tx.clone(), vec![txid]);
-                            }
+                            request_open_transaction(state, config, &tx, txid);
                         }
                         continue;
                     }
@@ -5978,7 +6001,7 @@ fn run_loop(
                     let txid = target.txid.clone();
                     let (sender, lookup) = tokio::sync::oneshot::channel();
                     tokio::spawn(async move {
-                        let _ = sender.send(lookup_cached_outpoint(&config, &txid).await);
+                        let _ = sender.send(cached_transaction(&config, &txid).await);
                     });
                     local_permission = Some(LocalOutpointPrompt {
                         index,
@@ -6400,6 +6423,9 @@ fn run_loop(
         };
 
         if !foreground_turn {
+            if !bookmarks.open && state.auxiliary.is_none() {
+                request_block_tile_transactions(state, config, &tx, body.height);
+            }
             request_chain_identity_names(state, config, &tx, chain_name_requests);
             let activity_changed = std::mem::take(&mut activity_needs_update);
             if redraw || activity_changed {
@@ -6421,6 +6447,7 @@ fn run_loop(
                     investigation = None;
                 }
             }
+            redraw |= update_transaction_actions(state, config, &tx);
             redraw |= token_control::request_current(state, config, &tx);
             if config.daemon.control.state() != crate::sources::ConnectionState::Disabled {
                 initialize_identity_json(state);
@@ -6712,6 +6739,56 @@ fn run_loop(
         cancel_search(&mut session.state);
     }
     Ok(())
+}
+
+fn request_block_tile_transactions(
+    state: &mut AppState,
+    config: &Config,
+    tx: &UnboundedSender<AppEvent>,
+    height: u16,
+) {
+    let Screen::Block {
+        target,
+        selected_tx,
+        mode: ViewMode::Overview,
+        ..
+    } = &state.screen
+    else {
+        return;
+    };
+    let Some(block) = state.store.block_for_target(target) else {
+        return;
+    };
+    if state.loading_blocks.contains(&block_load_key(target)) || height == 0 {
+        return;
+    }
+    let radius = usize::from(height);
+    let first = selected_tx
+        .saturating_sub(radius)
+        .min(block.summary.tx.len());
+    let last = selected_tx
+        .saturating_add(radius + 1)
+        .min(block.summary.tx.len());
+    let rows = &block.summary.tx[first..last];
+    if rows
+        .iter()
+        .any(|row| state.loading_transactions.contains(&row.txid))
+    {
+        return;
+    }
+    let cache_only = config.daemon.control.state() == crate::sources::ConnectionState::Disabled;
+    let candidates = rows
+        .iter()
+        .filter(|row| {
+            row.raw.is_none()
+                && !(cache_only && state.transaction_retry_after.contains_key(&row.txid))
+        })
+        .map(|row| row.txid.clone());
+    let requested = loadable_transaction_ids(state, candidates);
+    if !requested.is_empty() {
+        state.loading_transactions.extend(requested.iter().cloned());
+        spawn_transaction_batch(config.clone(), tx.clone(), requested, cache_only);
+    }
 }
 
 fn request_dashboard_transaction_hydration(
@@ -10766,11 +10843,7 @@ fn open_selected_marketplace_offer(
     match link {
         MarketplaceLink::Funding(txid) => {
             push_screen(state, transaction_screen(txid.clone()));
-            if state.store.contains_transaction(&txid) {
-                request_transaction_context(state, config, tx, &txid);
-            } else if state.loading_transactions.insert(txid.clone()) {
-                spawn_transaction_loader(config.clone(), tx.clone(), vec![txid]);
-            }
+            request_open_transaction(state, config, tx, txid);
         }
         MarketplaceLink::Identity(identity) => {
             push_screen(state, identity_screen(identity, None));
@@ -10818,11 +10891,7 @@ fn open_selected_mempool_transaction(
         state.store.replace_transaction(record);
     }
     push_screen(state, transaction_screen(txid.clone()));
-    if state.store.contains_transaction(&txid) {
-        request_transaction_context(state, config, tx, &txid);
-    } else if state.loading_transactions.insert(txid.clone()) {
-        spawn_transaction_loader(config.clone(), tx.clone(), vec![txid]);
-    }
+    request_open_transaction(state, config, tx, txid);
 }
 
 fn select_next_transaction(state: &mut AppState) {
@@ -11031,16 +11100,7 @@ fn open_selected_transaction_flow(
                     notarization: None,
                 },
             );
-            if !state.store.contains_transaction(&source_txid)
-                && state.loading_transactions.insert(source_txid.clone())
-            {
-                spawn_transaction_loader(
-                    config.clone(),
-                    event_tx.clone(),
-                    vec![source_txid.clone()],
-                );
-            }
-            request_transaction_context(state, config, event_tx, &source_txid);
+            request_open_transaction(state, config, event_tx, source_txid);
         }
         FlowLink::None => {}
     }
@@ -13227,6 +13287,8 @@ fn footer_paragraph(state: &AppState, theme: &Theme, mouse_capture: bool) -> Par
         } else {
             None
         };
+        let actions = state.store.transaction_actions.as_ref().filter(|actions|
+            state.auxiliary.is_none() && matches!(&state.screen, Screen::Transaction { txid, .. } if *txid == actions.txid));
         let offer_search = state.auxiliary.is_none()
             && matches!(
                 state.screen,
@@ -13252,20 +13314,46 @@ fn footer_paragraph(state: &AppState, theme: &Theme, mouse_capture: bool) -> Par
                     None => "",
                 }),
                 Span::raw(if bookmark_ui::supports_current(state) {
-                    "Shift-B add bookmark | "
+                    "Shift-B +bookmark | "
                 } else {
                     ""
                 }),
                 Span::raw(view),
+                Span::raw(
+                    if actions.is_some_and(|a| {
+                        a.links
+                            || state
+                                .store
+                                .reverse_relationships
+                                .get(&a.txid)
+                                .is_some_and(|links| !links.is_empty())
+                    }) {
+                        " | F3 links"
+                    } else {
+                        ""
+                    },
+                ),
+                Span::raw(if actions.is_some_and(|a| a.witnesses) {
+                    " | F4 witnesses"
+                } else {
+                    ""
+                }),
+                Span::raw(if actions.is_some_and(|a| a.defi) {
+                    " | F8 DeFi trail"
+                } else {
+                    ""
+                }),
                 Span::raw(if offer_search { " | e offer proof" } else { "" }),
             ]),
             Line::from(vec![
+                Span::raw("F1/? help | "),
+                Span::raw(views),
+                Span::raw(" | F10 estimate | "),
                 Span::styled("F2 sources | ", theme.link()),
                 Span::styled(BOOKMARKS_HINT, theme.link()),
-                Span::raw("F1/? help | "),
+                Span::raw("Shift-I names/IDs | Shift-D dates | "),
                 Span::styled(format!("{mouse} (Shift-M) | "), theme.warning()),
-                Span::raw(views),
-                Span::raw(" | F10 estimate | Shift-I names/IDs | Shift-D dates | q quit"),
+                Span::raw("q quit"),
             ]),
         ]
     };
@@ -13325,7 +13413,7 @@ fn control_help(screen: &Screen) -> &'static str {
             mode: ViewMode::Overview,
             ..
         } => {
-            "j/k select | [ inputs | ] outputs | Enter follow | b block | F3 links | F4 witnesses | F7 inclusions | F8 DeFi trail | Tab JSON | Left/h back"
+            "j/k select | [ inputs | ] outputs | Enter follow | b block | F7 inclusions | Tab JSON | Left/h back"
         }
         Screen::Address { .. } => {
             "j/k or arrows select identity/tx, Enter/Right/l opens, Left/h or Esc goes back"
@@ -14206,6 +14294,7 @@ fn render_dashboard_transactions(
             let mut tile = transaction_summary_tile(
                 theme,
                 TransactionTileContext {
+                    loading: state.loading_transactions.contains(&entry.txid),
                     currency: &currency,
                     store: &state.store,
                     block_time: block.summary.time,
@@ -14615,10 +14704,17 @@ fn render_block_view(
                 theme.base(),
             ),
             Span::styled("   Detail: ", theme.muted()),
-            Span::raw(if block.detail_loaded {
+            Span::raw(if state.loading_blocks.contains(&block_load_key(target)) {
+                "loading transaction details"
+            } else if block
+                .summary
+                .tx
+                .iter()
+                .all(|tx| tx.raw.is_some() || state.store.contains_transaction(&tx.txid))
+            {
                 "full tx cached"
             } else {
-                "loading full tx"
+                "partial transaction details"
             }),
         ]),
         Line::from(block_tags),
@@ -14637,7 +14733,7 @@ fn render_block_view(
         frame,
         config,
         theme,
-        &state.store,
+        state,
         block,
         selected_tx,
         block_layout[1],
@@ -14668,11 +14764,12 @@ fn render_transaction_tiles(
     frame: &mut Frame<'_>,
     config: &Config,
     theme: &Theme,
-    store: &ObjectStore,
+    state: &AppState,
     block: &BlockRecord,
     selected_tx: usize,
     area: Rect,
 ) {
+    let store = &state.store;
     let tx_count = block.summary.tx.len();
     let content = scroll_view::content_area(area, tx_count > 1);
     let currency = native_currency_name(config, store);
@@ -14696,11 +14793,14 @@ fn render_transaction_tiles(
             transaction_summary_tile(
                 theme,
                 TransactionTileContext {
+                    loading: state.loading_transactions.contains(&tx.txid),
                     currency: &currency,
                     store,
                     block_time: block.summary.time,
                 },
-                tx,
+                store
+                    .transaction(&tx.txid)
+                    .map_or(tx, |record| &record.summary),
                 selected_tx == index,
                 content.width,
             )
@@ -14777,7 +14877,11 @@ fn transaction_summary_tile(
         }
         tag_spans.push(badge_span(theme, StatusBadge::Mempool));
     }
-    let value_spans = transaction_tile_value_spans(tx, context.store, context.currency, theme);
+    let value_spans = if tx.raw.is_none() && context.loading {
+        vec![Span::styled("Inputs/outputs loading", theme.muted())]
+    } else {
+        transaction_tile_value_spans(tx, context.store, context.currency, theme)
+    };
     SummaryTile {
         title: None,
         selected,
@@ -14985,7 +15089,7 @@ fn transaction_tile_value_spans(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let Some(raw) = tx.raw.as_ref() else {
-        return vec![Span::styled("Inputs/outputs loading", theme.muted())];
+        return vec![Span::styled("Inputs/outputs not cached", theme.muted())];
     };
     let flows = transaction_flows(raw, store);
     let (values, _) = transaction_values_labels(raw, &flows, currency, store, Some(theme));
@@ -19816,6 +19920,74 @@ fn suspend_terminal(_terminal: &mut Tui, _mouse_capture: bool) -> Result<()> {
     Ok(())
 }
 
+fn request_stored_relationships(
+    config: &Config,
+    tx: &UnboundedSender<AppEvent>,
+    txid: &str,
+    report_errors: bool,
+) {
+    let system = config.chain_cache_key();
+    let path = config.cache_path.clone();
+    let txid = txid.to_owned();
+    let sender = tx.clone();
+    tokio::spawn(async move {
+        let result = match Cache::open(&path) {
+            Ok(cache) => cache
+                .reverse_links(system, txid.clone())
+                .await
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if result.is_ok() || report_errors {
+            let _ = sender.send(AppEvent::StoredRelationships { txid, result });
+        }
+    });
+}
+
+fn update_transaction_actions(
+    state: &mut AppState,
+    config: &Config,
+    tx: &UnboundedSender<AppEvent>,
+) -> bool {
+    let Screen::Transaction { txid, .. } = &state.screen else {
+        state.store.transaction_actions = None;
+        return false;
+    };
+    let Some(record) = state.store.transaction(txid) else {
+        return false;
+    };
+    let (Some(prepared), Some(system)) = (&record.prepared, config.chain.system_id.get()) else {
+        return false;
+    };
+    if state
+        .store
+        .transaction_actions
+        .as_ref()
+        .is_some_and(|known| {
+            known.txid == *txid && known.system == *system && Arc::ptr_eq(prepared, &known.prepared)
+        })
+    {
+        return false;
+    }
+    let new_target = state
+        .store
+        .transaction_actions
+        .as_ref()
+        .is_none_or(|known| known.txid != *txid || known.system != *system);
+    state.store.transaction_actions = Some(TransactionActions {
+        txid: txid.clone(),
+        system: system.clone(),
+        prepared: prepared.clone(),
+        links: !crate::relationships::transaction_links(system, &record.raw_json).is_empty(),
+        witnesses: !crate::witnesses::roots(&record.raw_json).is_empty(),
+        defi: !crate::defi::roots(&record.raw_json).is_empty(),
+    });
+    if new_target {
+        request_stored_relationships(config, tx, txid, false);
+    }
+    true
+}
+
 fn session_relationships(
     sessions: &[ChainSession],
     active: usize,
@@ -21385,6 +21557,71 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(current_json_document(&state).unwrap().title, "block 2");
+    }
+
+    #[tokio::test]
+    async fn cached_transaction_validates_source_chain_and_inclusion_without_network() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = regression_config();
+        config.daemon.port = listener.local_addr().unwrap().port();
+        config.cache_path = std::env::temp_dir().join(format!(
+            "carbide-transaction-resolution-{}.sqlite3",
+            std::process::id()
+        ));
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        config.daemon.api_pool = Arc::new(crate::sources::ApiPool::new(
+            config.chain_cache_key(),
+            vec![crate::sources::ApiEndpoint {
+                url: url.clone(),
+                control: Default::default(),
+                retry_after: Default::default(),
+            }],
+            None,
+        ));
+        let local = config.daemon_cache_key();
+        let api = crate::rpc::source_id("public-api", &url);
+        let system = config.chain_cache_key();
+        let cache = Cache::open(&config.cache_path).unwrap();
+        let txid = "f".repeat(64);
+        let confirmed = json!({"txid":txid,"blockhash":"block"});
+        let put = |source: &str, chain: &str, raw: Value| {
+            cache
+                .put_raw_rpc(
+                    source,
+                    chain,
+                    "getrawtransaction",
+                    &json!([txid, 1]).to_string(),
+                    &json!({"result":raw,"error":null}).to_string(),
+                )
+                .unwrap();
+        };
+        let checks = async {
+            put(&local, "iOtherSystem", confirmed.clone());
+            put(&local, &system, json!({"txid":"wrong","blockhash":"block"}));
+            put(&api, &system, json!({"txid":txid}));
+            assert!(cached_transaction(&config, &txid).await.unwrap().is_none());
+            put("removed-source", &system, confirmed.clone());
+            let read_source = || async {
+                let record = cached_transaction(&config, &txid).await.unwrap().unwrap();
+                assert_eq!(record.block_height, None);
+                assert_eq!(record.block_time, 0);
+                record.source_id.unwrap()
+            };
+            assert_eq!(read_source().await, "removed-source");
+            put(&api, &system, confirmed.clone());
+            assert_eq!(read_source().await, api);
+            put(&local, &system, confirmed);
+            assert_eq!(read_source().await, local);
+            let mut broken = config.clone();
+            broken.cache_path = config.cache_path.join("invalid");
+            assert!(load_transaction(&broken, &txid).await.is_err());
+        };
+        tokio::select! {
+            biased;
+            connection = listener.accept() => panic!("Unexpected RPC connection: {connection:?}"),
+            () = checks => {}
+        }
+        let _ = fs::remove_file(config.cache_path);
     }
 
     #[tokio::test]

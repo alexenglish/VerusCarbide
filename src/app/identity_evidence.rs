@@ -12,12 +12,7 @@ async fn load_evidence_transaction(
     client: &RpcClient,
     txid: &str,
 ) -> Result<TransactionRecord> {
-    let params = serde_json::to_string(&[json!(txid), json!(1)])?;
-    if let Some((raw, source)) = cached_rpc_response(config, "getrawtransaction", &params).await?
-        && raw.get("blockhash").is_some()
-    {
-        let mut record = transaction_record(txid, raw);
-        record.source_id = Some(source);
+    if let Some(record) = cached_transaction(config, txid).await? {
         return Ok(record);
     }
     let output = client.get_raw_transaction(txid).await?;
