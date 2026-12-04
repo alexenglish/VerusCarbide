@@ -103,11 +103,20 @@ impl FeedStatus {
 }
 
 #[derive(Debug, Default)]
+struct TopicCounts {
+    received: u64,
+    gaps: u64,
+    sequence: u32,
+}
+
+#[derive(Debug, Default)]
 struct Data {
     revision: u64,
     settings: Settings,
     statuses: BTreeMap<String, Status>,
     last_notifications: BTreeMap<Topic, Instant>,
+    counts: BTreeMap<Topic, TopicCounts>,
+    last_membership: Option<Instant>,
     chain_revision: u64,
     tx_revision: u64,
     tx_last: Option<Instant>,
@@ -207,6 +216,24 @@ impl Hub {
             .collect()
     }
 
+    pub(crate) fn membership_checked(&self) {
+        self.data().last_membership = Some(Instant::now());
+    }
+
+    pub(crate) fn last_membership(&self) -> Option<Instant> {
+        self.data().last_membership
+    }
+
+    pub(crate) fn topic_counts(&self, topic: Topic) -> String {
+        match self.data().counts.get(&topic) {
+            Some(counts) => format!(
+                "{} received · seq {} · {} gaps",
+                counts.received, counts.sequence, counts.gaps
+            ),
+            None => "0 received · seq — · 0 gaps".into(),
+        }
+    }
+
     pub(crate) fn refresh_chain(&self) {
         self.data().changed(true, false, true);
         self.chain_wake.notify_one();
@@ -304,6 +331,8 @@ impl Data {
     }
 
     fn clear_observations(&mut self) {
+        self.counts.clear();
+        self.last_membership = None;
         self.statuses.clear();
         self.last_notifications.clear();
         self.blocks.clear();
@@ -450,11 +479,13 @@ fn accept(
         let gap = sequences
             .insert(topic, sequence)
             .is_some_and(|previous| previous.wrapping_add(1) != sequence);
-        if !matches!(body, Body::Unsupported) {
-            data.statuses
-                .insert(endpoint.url.clone(), Status::Connected);
-            data.last_notifications.insert(topic, Instant::now());
-        }
+        let counts = data.counts.entry(topic).or_default();
+        counts.received += 1;
+        counts.gaps += u64::from(gap);
+        counts.sequence = sequence;
+        data.statuses
+            .insert(endpoint.url.clone(), Status::Connected);
+        data.last_notifications.insert(topic, Instant::now());
         match body {
             Body::Block(block) => {
                 if !data
@@ -559,6 +590,12 @@ mod tests {
         assert_eq!(hub.chain_signal().version, chain);
         event(transport::Event::Data(Topic::HashTx, vec![0; 32], 2));
         assert_ne!(hub.chain_signal().version, chain);
+        assert_eq!(hub.data().counts[&Topic::HashTx].gaps, 1);
+        event(transport::Event::Unreachable);
+        event(transport::Event::Connected);
+        event(transport::Event::Data(Topic::HashTx, vec![0; 1], 80));
+        assert_eq!(hub.data().counts[&Topic::HashTx].received, 4);
+        assert_eq!(hub.data().counts[&Topic::HashTx].gaps, 1);
         hub.configure(Settings::default());
         let changed = hub.chain_signal().version;
         event(transport::Event::Connected);

@@ -44,27 +44,16 @@ impl Editor {
     }
 
     fn edit_key(&mut self, code: KeyCode) {
-        let field = &mut self.fields[self.field];
-        let cursor = &mut self.cursors[self.field];
-        let previous = field[..*cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
-        let next = *cursor + field[*cursor..].chars().next().map_or(0, char::len_utf8);
-        match code {
-            KeyCode::Left => *cursor = previous,
-            KeyCode::Right => *cursor = next,
-            KeyCode::Home => *cursor = 0,
-            KeyCode::End => *cursor = field.len(),
-            KeyCode::Backspace => {
-                field.drain(previous..*cursor);
-                *cursor = previous;
+        if let KeyCode::Char(c) = code {
+            if !c.is_control() {
+                self.insert(c.encode_utf8(&mut [0; 4]));
             }
-            KeyCode::Delete => {
-                field.drain(*cursor..next);
-            }
-            KeyCode::Char(c) if !c.is_control() => self.insert(c.encode_utf8(&mut [0; 4])),
-            _ => {}
+        } else {
+            input::edit_text(
+                &mut self.fields[self.field],
+                &mut self.cursors[self.field],
+                code,
+            );
         }
     }
 }
@@ -872,7 +861,9 @@ impl Workspace {
                 let mut line = selection_line(theme, active, format!("{label}: "));
                 let available = width.saturating_sub(line.width());
                 let display = if active && available > 0 {
-                    visible_edit_field(value, editor.cursors[index], available - 1)
+                    let (before, after) =
+                        input::visible_edit_text(value, editor.cursors[index], available - 1);
+                    format!("{before}_{after}")
                 } else {
                     truncate_middle(value, available)
                 };
@@ -900,39 +891,6 @@ impl Workspace {
 
 fn dialog_width(area: Rect) -> u16 {
     area.width.saturating_sub(2).min(DIALOG_MAX_WIDTH)
-}
-
-fn visible_edit_field(value: &str, cursor: usize, width: usize) -> String {
-    let (before, after) = value.split_at(cursor);
-    let before_width = Span::raw(before).width();
-    let after_width = Span::raw(after).width();
-    if before_width + after_width <= width {
-        return format!("{before}_{after}");
-    }
-
-    fn fit_chars(chars: impl Iterator<Item = char>, room: &mut usize) -> usize {
-        let mut bytes = 0;
-        for ch in chars {
-            let columns = Span::raw(ch.encode_utf8(&mut [0; 4]) as &str).width();
-            let Some(left) = room.checked_sub(columns) else {
-                break;
-            };
-            *room = left;
-            bytes += ch.len_utf8();
-        }
-        bytes
-    }
-
-    let after_room = after_width.min(width / 2);
-    let mut before_room = width - after_room;
-    let prefix_bytes = fit_chars(before.chars().rev(), &mut before_room);
-    let mut remaining = before_room + after_room;
-    let suffix_bytes = fit_chars(after.chars(), &mut remaining);
-    format!(
-        "{}_{}",
-        &before[before.len() - prefix_bytes..],
-        &after[..suffix_bytes]
-    )
 }
 
 fn render_dialog(

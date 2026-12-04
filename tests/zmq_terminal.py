@@ -126,7 +126,7 @@ def run(topics, split=False):
         ),
         "getblockheader": header,
         "getblock": detail,
-        "getrawmempool": lambda _: state["mempool"],
+        "getrawmempool": lambda args: state["mempool"] if args else list(state["mempool"]),
         "getrawtransaction": raw_transaction,
     }
     try:
@@ -229,6 +229,29 @@ def run(topics, split=False):
                     before = server.calls.count("getrawmempool")
                     terminal.read(2.1)
                     assert before == server.calls.count("getrawmempool"), server.requests
+                    before = len(server.requests)
+                    deadline = time.monotonic() + 18
+                    while ("getrawmempool", []) not in server.requests[before:] and time.monotonic() < deadline:
+                        terminal.read(0.1)
+                    terminal.read(0.3)
+                    assert [args for method, args in server.requests[before:] if method == "getrawmempool"] == [[]]
+                    # Equal-sized replacement with no notification after the follow-up.
+                    quiet_txid, quiet_raw = transaction(7)
+                    state["mempool"].pop(second_txid)
+                    state["mempool"][quiet_txid] = dict(size=len(quiet_raw), height=1, time=int(time.time()))
+                    deadline = time.monotonic() + 18
+                    while quiet_txid[:6] not in terminal.read(0.1) and time.monotonic() < deadline:
+                        pass
+                    assert quiet_txid[:6] in terminal.screen()
+                    assert ("getrawmempool", []) in server.requests
+                    # A delivered notification must survive transient membership failures.
+                    server.rpc_handlers["getrawmempool"] = lambda _: None
+                    before = server.calls.count("getrawmempool")
+                    send("rawtx")
+                    wait(terminal, lambda: server.calls.count("getrawmempool") >= before + 2)
+                    server.rpc_handlers["getrawmempool"] = lambda args: state["mempool"] if args else list(state["mempool"])
+                    wait(terminal, lambda: "Refresh failed" not in terminal.screen()
+                         and server.calls.count("getrawmempool") > before + 2)
                     third_txid, third_raw = transaction(6)
                     state["mempool"][third_txid] = dict(size=len(third_raw), height=1, time=int(time.time()))
                     terminal.key(b"\x1b[15~")  # F5

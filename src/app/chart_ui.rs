@@ -2,6 +2,7 @@
 use super::*;
 use ratatui::widgets::{Axis, Chart, Dataset, GraphType};
 mod fee_pool;
+pub(super) mod miner;
 pub(super) mod seek;
 pub(super) use seek::Outcome as SeekOutcome;
 pub(super) use seek::{
@@ -57,6 +58,7 @@ pub(super) enum Metric {
     Staking,
     Balance,
     FeePool,
+    Miners,
 }
 impl Metric {
     fn label(self) -> &'static str {
@@ -66,6 +68,7 @@ impl Metric {
             Self::Staking => "Staking difficulty",
             Self::Balance => "PoW Ratio",
             Self::FeePool => "Fee pool balances",
+            Self::Miners => "Mining payout distribution",
         }
     }
 }
@@ -149,6 +152,7 @@ impl Sample {
     fn value(&self, metric: Metric) -> Option<f64> {
         match metric {
             Metric::Interval => self.interval,
+            Metric::Miners => None,
             Metric::Mining => self.mining,
             Metric::Staking => self.staking,
             Metric::FeePool => self.pool.map(|amounts| amounts[0] as f64 / 100_000_000.0),
@@ -161,7 +165,7 @@ impl Sample {
     }
     fn average(&self, metric: Metric) -> Option<Average> {
         match metric {
-            Metric::Interval | Metric::Balance | Metric::FeePool => None,
+            Metric::Interval | Metric::Balance | Metric::FeePool | Metric::Miners => None,
             Metric::Mining => self.averages[0],
             Metric::Staking => self.averages[1],
         }
@@ -226,6 +230,7 @@ pub(super) struct Page {
     span: TimeSpan,
     complete: bool,
     pool: Option<fee_pool::Series>,
+    miners: miner::Distribution,
 }
 #[derive(Debug, Clone)]
 pub(super) struct View {
@@ -234,6 +239,10 @@ pub(super) struct View {
     pool_log: bool,
     pool_fit: bool,
     pool_detail: bool,
+    miner_table: bool,
+    miner_row: usize,
+    pub(super) miner_reference: bool,
+    miner_reference_row: usize,
     pub selected: Option<String>,
     pub page: Option<Page>,
     pub loading: bool,
@@ -286,6 +295,10 @@ pub(super) fn screen(state: &AppState) -> Screen {
         pool_log: false,
         pool_fit: false,
         pool_detail: false,
+        miner_table: false,
+        miner_row: 0,
+        miner_reference: false,
+        miner_reference_row: 0,
         selected: None,
         page: None,
         loading: true,
@@ -345,6 +358,7 @@ impl View {
         self.selected = Some(samples[next].hash.clone());
     }
     fn reload(&mut self, end: u64, anchor: Option<String>, refresh: bool) {
+        self.miner_row = 0;
         self.focus = None;
         self.seek_source = None;
         self.seek_note = None;
@@ -367,6 +381,33 @@ pub(super) fn handle_key(
     let Screen::Charts(view) = &mut state.screen else {
         return false;
     };
+    if view.metric == Metric::Miners
+        && matches!(code, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l'))
+    {
+        if let Some(address) = miner::selected_address(view).map(str::to_owned) {
+            push_screen(state, address_screen(address.clone()));
+            request_address_detail(state, config, tx, &address);
+        }
+        return true;
+    }
+    if view.metric == Metric::Miners && view.miner_reference {
+        match code {
+            KeyCode::Char('p') | KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                view.miner_reference = false;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                view.miner_reference_row =
+                    (view.miner_reference_row + 1).min(miner::last_row(view));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                view.miner_reference_row = view.miner_reference_row.saturating_sub(1);
+            }
+            KeyCode::Home => view.miner_reference_row = 0,
+            KeyCode::End => view.miner_reference_row = miner::last_row(view),
+            _ => return false,
+        }
+        return true;
+    }
     match code {
         KeyCode::Char('v') if view.metric == Metric::FeePool => {
             view.pool_currency = if view
@@ -404,16 +445,22 @@ pub(super) fn handle_key(
             view.loading = false;
             view.seek_action = None;
         }
-        KeyCode::Char('1' | '2' | '3' | '4' | '5') => {
+        KeyCode::Char('1' | '2' | '3' | '4' | '5' | '6') => {
             let old_metric = view.metric;
             view.metric = match code {
                 KeyCode::Char('2') => Metric::Mining,
                 KeyCode::Char('3') => Metric::Staking,
                 KeyCode::Char('4') => Metric::Balance,
                 KeyCode::Char('5') => Metric::FeePool,
+                KeyCode::Char('6') => Metric::Miners,
                 _ => Metric::Interval,
             };
-            if (view.metric == Metric::Balance && old_metric != Metric::Balance)
+            if old_metric != view.metric {
+                view.miner_row = 0;
+            }
+            if (view.metric == Metric::Miners && old_metric != Metric::Miners)
+                || (old_metric == Metric::Miners && old_metric != view.metric && view.loading)
+                || (view.metric == Metric::Balance && old_metric != Metric::Balance)
                 || (view.metric == Metric::FeePool && old_metric != Metric::FeePool)
                 || (old_metric == Metric::FeePool && view.metric != Metric::FeePool && view.loading)
             {
@@ -431,6 +478,18 @@ pub(super) fn handle_key(
                 view.selected = None;
             }
         }
+        KeyCode::Char('p') if view.metric == Metric::Miners => view.miner_reference = true,
+        KeyCode::Tab | KeyCode::BackTab if view.metric == Metric::Miners => {
+            view.miner_table = !view.miner_table;
+        }
+        KeyCode::Down | KeyCode::Char('j') if view.metric == Metric::Miners => {
+            view.miner_row = view.miner_row.saturating_add(1).min(miner::last_row(view));
+        }
+        KeyCode::Up | KeyCode::Char('k') if view.metric == Metric::Miners => {
+            view.miner_row = view.miner_row.saturating_sub(1);
+        }
+        KeyCode::Home if view.metric == Metric::Miners => view.miner_row = 0,
+        KeyCode::End if view.metric == Metric::Miners => view.miner_row = miner::last_row(view),
         KeyCode::Down | KeyCode::Char('j') => view.select(-1, None),
         KeyCode::Up | KeyCode::Char('k') => view.select(1, None),
         KeyCode::Home => view.select(0, Some(false)),
@@ -511,6 +570,12 @@ pub(super) fn drive(
     tx: &UnboundedSender<AppEvent>,
     task: &mut Option<Task>,
 ) {
+    if !state.unmask_identity_addresses
+        && let Screen::Charts(view) = &state.screen
+        && view.metric == Metric::Miners
+    {
+        request_identity_names(state, config, tx, miner::identity_references(view));
+    }
     let Screen::Charts(view) = &mut state.screen else {
         *task = None;
         return;
@@ -774,6 +839,7 @@ fn make_page(
         span,
         complete,
         pool: None,
+        miners: miner::Distribution::default(),
     }
 }
 async fn cached_header(
@@ -827,6 +893,14 @@ async fn load(config: Config, view: View, tx: UnboundedSender<AppEvent>) {
             result = pool_result;
         }
     }
+    if view.metric == Metric::Miners
+        && let Some(page) = &mut latest
+    {
+        let miner_result = miner::load(&config, &view, page, &tx).await;
+        if result.is_ok() {
+            result = miner_result;
+        }
+    }
     let _ = tx.send(AppEvent::ChartUpdated {
         request,
         page: latest,
@@ -870,7 +944,7 @@ impl History {
     fn for_metric(mut self, metric: Metric) -> Self {
         if metric == Metric::Balance {
             self.context_window = BALANCE_WINDOWS[1];
-        } else if metric == Metric::FeePool {
+        } else if matches!(metric, Metric::FeePool | Metric::Miners) {
             self.context_window = 2;
         }
         self
@@ -1400,14 +1474,55 @@ fn grid_color(theme: &Theme) -> ratatui::style::Color {
         _ => Color::DarkGray,
     }
 }
-pub(super) fn render(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
-    render_chart(frame, theme, view, area);
+pub(super) fn render(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    view: &View,
+    area: Rect,
+    identity_display: impl Fn(&str) -> String,
+) {
+    render_chart(frame, theme, view, area, identity_display);
     seek::render(frame, theme, view, area);
 }
 
-fn render_chart(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
+fn render_endpoints(frame: &mut Frame<'_>, theme: &Theme, page: &Page, area: Rect) {
+    let dates = page
+        .samples
+        .first()
+        .zip(page.samples.last())
+        .map(|(first, last)| {
+            format!(
+                "Start #{}  {}\nEnd   #{}  {}",
+                first.height,
+                theme.format_time(first.time),
+                last.height,
+                theme.format_time(last.time)
+            )
+        })
+        .unwrap_or_else(|| "Endpoint times unavailable".into());
+    frame.render_widget(
+        Paragraph::new(dates)
+            .style(theme.muted())
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn plot_frame(theme: &Theme) -> Block<'static> {
+    Block::default().borders(Borders::ALL).style(theme.base())
+}
+
+fn render_chart(
+    frame: &mut Frame<'_>,
+    theme: &Theme,
+    view: &View,
+    area: Rect,
+    identity_display: impl Fn(&str) -> String,
+) {
     let compact = area.height < 22;
-    let detail_height = if view.metric == Metric::FeePool {
+    let detail_height = if view.metric == Metric::Miners {
+        1
+    } else if view.metric == Metric::FeePool {
         6
     } else if view.metric == Metric::Balance {
         4
@@ -1443,7 +1558,7 @@ fn render_chart(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
         Paragraph::new(Line::from(vec![
             Span::styled("Charts  ", theme.focused()),
             Span::styled(
-                "1 Intervals  2 Mining  3 Staking  4 PoW Ratio  5 Fee pool   ",
+                "1 Intervals  2 Mining  3 Staking  4 PoW Ratio  5 Fee pool  6 Miners   ",
                 theme.link(),
             ),
             Span::raw(if view.loading {
@@ -1454,6 +1569,16 @@ fn render_chart(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
         ])),
         rows[1],
     );
+    if view.metric == Metric::Miners {
+        miner::render(
+            frame,
+            theme,
+            view,
+            Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).split(area)[1],
+            identity_display,
+        );
+        return;
+    }
     let Some(page) = &view.page else {
         frame.render_widget(
             Paragraph::new(
@@ -1696,7 +1821,7 @@ fn render_chart(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
         Chart::new(datasets)
             .legend_position(None)
             .style(theme.base())
-            .block(Block::default().borders(Borders::ALL))
+            .block(plot_frame(theme))
             .x_axis(
                 Axis::default()
                     .title(
@@ -1751,7 +1876,7 @@ fn render_chart(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
     // Chart's native labels use integer floor spacing, while Canvas rounds
     // pixel positions. Align labels to the actual grid projection at every size.
     if rows[3].height > 4 && rows[3].width > 5 {
-        let inner = Block::default().borders(Borders::ALL).inner(rows[3]);
+        let inner = plot_frame(theme).inner(rows[3]);
         let labels = ticks
             .iter()
             .map(|v| {
@@ -1792,26 +1917,7 @@ fn render_chart(frame: &mut Frame<'_>, theme: &Theme, view: &View, area: Rect) {
                 .set_style(theme.muted());
         }
     }
-    let dates = page
-        .samples
-        .first()
-        .zip(page.samples.last())
-        .map(|(first, last)| {
-            format!(
-                "Start #{}  {}\nEnd   #{}  {}",
-                first.height,
-                theme.format_time(first.time),
-                last.height,
-                theme.format_time(last.time)
-            )
-        })
-        .unwrap_or_else(|| "Endpoint times unavailable".into());
-    frame.render_widget(
-        Paragraph::new(dates)
-            .style(theme.muted())
-            .wrap(Wrap { trim: false }),
-        rows[4],
-    );
+    render_endpoints(frame, theme, page, rows[4]);
     let value_label = |sample: &Sample| {
         let value = sample
             .value(view.metric)
@@ -2087,7 +2193,7 @@ mod tests {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| render(frame, &theme, &view, frame.area()))
+                .draw(|frame| render(frame, &theme, &view, frame.area(), str::to_owned))
                 .unwrap();
             if width >= 80 {
                 let text = terminal
@@ -2172,7 +2278,7 @@ mod tests {
             view.pool_currency = currency;
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
             terminal
-                .draw(|frame| render(frame, &theme, &view, frame.area()))
+                .draw(|frame| render(frame, &theme, &view, frame.area(), str::to_owned))
                 .unwrap();
             let text = terminal
                 .backend()
@@ -2553,7 +2659,7 @@ mod tests {
         let theme = Theme::desert(crate::cli::EmojiMode::Off);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 34)).unwrap();
         terminal
-            .draw(|frame| render(frame, &theme, &view, frame.area()))
+            .draw(|frame| render(frame, &theme, &view, frame.area(), str::to_owned))
             .unwrap();
         let rows = terminal
             .backend()
@@ -2783,7 +2889,7 @@ mod tests {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| render(frame, &theme, &view, frame.area()))
+                .draw(|frame| render(frame, &theme, &view, frame.area(), str::to_owned))
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let text = buffer
@@ -2982,7 +3088,7 @@ mod tests {
                 let mut terminal = Terminal::new(backend).unwrap();
                 let theme = Theme::desert(crate::cli::EmojiMode::Off);
                 terminal
-                    .draw(|frame| render(frame, &theme, &view, frame.area()))
+                    .draw(|frame| render(frame, &theme, &view, frame.area(), str::to_owned))
                     .unwrap();
                 let text = terminal
                     .backend()

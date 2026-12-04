@@ -459,6 +459,7 @@ mod tests {
             span: TimeSpan::Hours2,
             complete: true,
             pool: None,
+            miners: Default::default(),
         });
         view.seek = Some(Prompt::new(false));
         view.loading = true;

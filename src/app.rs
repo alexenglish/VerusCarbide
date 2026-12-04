@@ -357,6 +357,7 @@ struct MempoolEntry {
 
 #[derive(Debug)]
 struct MempoolSnapshot {
+    unchanged: bool,
     entries: Vec<MempoolEntry>,
     total_bytes: u64,
     previews: HashMap<Txid, TransactionSummary>,
@@ -461,6 +462,9 @@ struct MempoolState {
     loading_since: Option<Instant>,
     bulk_pending: bool,
     zmq_seen: u64,
+    requested_revision: u64,
+    retry_at: Option<Instant>,
+    failures: u32,
     needs_refresh: bool,
     last_refresh: Option<Instant>,
     follow_up_at: Option<Instant>,
@@ -469,7 +473,11 @@ struct MempoolState {
 
 impl MempoolState {
     fn refresh_due(&self, hint: crate::zmq::Signal, full: bool, polling_seconds: u64) -> bool {
-        full || self.needs_refresh
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return false;
+        }
+        full || self.retry_at.is_some()
+            || self.needs_refresh
             || (hint.ready && hint.version != self.zmq_seen)
             || self.follow_up_at.is_some_and(|at| at <= Instant::now())
             || self.last_refresh.is_none_or(|last| {
@@ -593,6 +601,7 @@ struct LogFeedState {
 struct SearchState {
     active: bool,
     query: String,
+    cursor: usize,
     pending_request: Option<u64>,
     task: Option<tokio::task::AbortHandle>,
     next_request: u64,
@@ -1497,6 +1506,7 @@ pub fn run(
         route_label(&route),
     )];
     if let Some(query) = start_object {
+        sessions[0].state.search.cursor = query.len();
         sessions[0].state.search.query = query;
         sessions[0].state.search.active = true;
         let session = &mut sessions[0];
@@ -2065,6 +2075,8 @@ fn invalidate_reorg_views(state: &mut AppState) {
     state.marketplace.refresh_requested = true;
     state.marketplace.error = Some("Branch changed; awaiting refreshed offers".into());
     state.mempool.loading_since = None;
+    state.mempool.retry_at = None;
+    state.mempool.failures = 0;
     state.mempool.last_refresh = None;
     state.mempool.follow_up_at = None;
     state.dashboard.loading_older_since = None;
@@ -2497,6 +2509,7 @@ fn spawn_mempool_loader(
     tx: UnboundedSender<AppEvent>,
     full: bool,
     started: Instant,
+    known: Option<HashSet<Txid>>,
 ) {
     config.daemon.api_pool = Arc::default();
     let tx = revision_sender(&config, tx);
@@ -2504,6 +2517,18 @@ fn spawn_mempool_loader(
     tokio::spawn(async move {
         let result = async {
             let client = RpcClient::for_config(&config)?;
+            if let Some(known) = known {
+                let ids: crate::rpc::RpcCallOutput<HashSet<Txid>> =
+                    client.call_with_raw("getrawmempool", &[]).await?;
+                if ids.result == known {
+                    return Ok(MempoolSnapshot {
+                        unchanged: true,
+                        entries: Vec::new(),
+                        total_bytes: 0,
+                        previews: HashMap::new(),
+                    });
+                }
+            }
             let output = client.get_raw_mempool_verbose(full).await?;
             let mut snapshot = parse_mempool_snapshot(output.result);
             for entry in &snapshot.entries {
@@ -2657,6 +2682,7 @@ fn parse_mempool_snapshot(values: HashMap<String, Value>) -> MempoolSnapshot {
             .then_with(|| left.txid.cmp(&right.txid))
     });
     MempoolSnapshot {
+        unchanged: false,
         entries,
         total_bytes,
         previews,
@@ -4820,7 +4846,14 @@ fn run_loop(
                 continue;
             }
             if state.search.active {
-                handle_search_key(state, config, &tx, key.code);
+                // A keypad Enter sent as LF is indistinguishable from Ctrl-J.
+                let code =
+                    if key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL {
+                        KeyCode::Enter
+                    } else {
+                        key.code
+                    };
+                handle_search_key(state, config, &tx, code);
                 continue;
             }
             if let Screen::Currencies(view) = &mut state.screen
@@ -4951,6 +4984,7 @@ fn run_loop(
                 state.help_return = None;
                 begin_search(state);
                 state.search.query = "estimate:".into();
+                state.search.cursor = state.search.query.len();
                 continue;
             }
             if key.code == KeyCode::F(9)
@@ -5539,6 +5573,7 @@ fn run_loop(
                     });
                 }
                 KeyCode::F(5) if matches!(state.screen, Screen::Mempool) => {
+                    state.mempool.retry_at = None;
                     state.mempool.needs_refresh = true;
                 }
                 KeyCode::F(5) if matches!(state.screen, Screen::Marketplace) => {
@@ -6255,6 +6290,7 @@ fn run_loop(
                         &session.tx,
                         false,
                         5,
+                        false,
                     );
                 }
                 redraw |= drain_app_events_until(
@@ -6986,6 +7022,7 @@ fn open_mempool_root(state: &mut AppState) {
     cancel_search(state);
     state.search.status = None;
     if !matches!(state.screen, Screen::Mempool) {
+        state.mempool.retry_at = None;
         state.mempool.bulk_pending = true;
     }
     set_navigation_root(state, Screen::Mempool);
@@ -7269,6 +7306,7 @@ fn request_mempool_refresh_if_needed(
         tx,
         full,
         MEMPOOL_REFRESH_SECONDS,
+        matches!(state.screen, Screen::Mempool),
     );
 }
 
@@ -7278,12 +7316,21 @@ fn refresh_mempool(
     tx: &UnboundedSender<AppEvent>,
     full: bool,
     polling_seconds: u64,
+    visible: bool,
 ) {
     if mempool.loading_since.is_some() {
         return;
     }
     let (hint, last_event) = config.daemon.control.zmq.mempool_signal(mempool.zmq_seen);
-    if mempool.refresh_due(hint, full, polling_seconds) {
+    let due = mempool.refresh_due(hint, full, polling_seconds);
+    let probe = !due
+        && visible
+        && hint.connected
+        && mempool.retry_at.is_none()
+        && mempool
+            .last_refresh
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(15));
+    if due || probe {
         let started = Instant::now();
         // An immediate snapshot handles the notification. A single follow-up
         // covers admissions in the next daemon notification batch.
@@ -7298,8 +7345,15 @@ fn refresh_mempool(
         mempool.needs_refresh = false;
         mempool.bulk_pending &= !full;
         mempool.loading_since = Some(started);
-        mempool.zmq_seen = hint.version;
-        spawn_mempool_loader(config.clone(), tx.clone(), full && !hint.connected, started);
+        mempool.requested_revision = hint.version;
+        let known = probe.then(|| mempool.entries.iter().map(|e| e.txid.clone()).collect());
+        spawn_mempool_loader(
+            config.clone(),
+            tx.clone(),
+            full && !hint.connected,
+            started,
+            known,
+        );
     }
 }
 
@@ -7449,6 +7503,7 @@ fn begin_search(state: &mut AppState) {
     cancel_search(state);
     state.search.active = true;
     state.search.query.clear();
+    state.search.cursor = 0;
     state.search.status = None;
 }
 
@@ -7556,7 +7611,8 @@ fn paste_into_active_input(state: &mut AppState, text: &str) {
             handle_save_prompt_key(state, KeyCode::Char(ch));
         }
     } else if state.search.active {
-        state.search.query.push_str(text);
+        state.search.query.insert_str(state.search.cursor, text);
+        state.search.cursor += text.len();
         state.search.status = None;
     } else if state.auxiliary.is_none() {
         match &mut state.screen {
@@ -7594,15 +7650,17 @@ fn handle_search_key(
             state.search.active = false;
         }
         KeyCode::Enter => submit_search(state, config, event_tx),
-        KeyCode::Backspace => {
-            state.search.query.pop();
+        KeyCode::Char(ch) if !ch.is_control() => {
+            state.search.query.insert(state.search.cursor, ch);
+            state.search.cursor += ch.len_utf8();
             state.search.status = None;
         }
-        KeyCode::Char(ch) => {
-            state.search.query.push(ch);
-            state.search.status = None;
+        _ => {
+            input::edit_text(&mut state.search.query, &mut state.search.cursor, key);
+            if matches!(key, KeyCode::Backspace | KeyCode::Delete) {
+                state.search.status = None;
+            }
         }
-        _ => {}
     }
 }
 
@@ -8039,6 +8097,10 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
             event,
         } => {
             if control.accepts(generation) {
+                if matches!(event.as_ref(), AppEvent::MempoolRefresh { started, result: Ok(_) } if Some(*started) == state.mempool.loading_since)
+                {
+                    control.zmq.membership_checked();
+                }
                 apply_app_event(state, *event);
             } else {
                 match *event {
@@ -8155,9 +8217,16 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
                 return;
             }
             state.mempool.loading_since = None;
-            state.mempool.last_refresh = Some(Instant::now());
             match result {
                 Ok(mut snapshot) => {
+                    state.mempool.last_refresh = Some(Instant::now());
+                    state.mempool.error = None;
+                    state.mempool.retry_at = None;
+                    state.mempool.failures = 0;
+                    state.mempool.zmq_seen = state.mempool.requested_revision;
+                    if snapshot.unchanged {
+                        return;
+                    }
                     snapshot.entries.retain(|entry| {
                         state
                             .store
@@ -8205,7 +8274,12 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
                         .min(state.mempool.entries.len().saturating_sub(1));
                     state.mempool.error = None;
                 }
-                Err(error) => state.mempool.error = Some(error),
+                Err(error) => {
+                    let delay = 1 << state.mempool.failures.min(3);
+                    state.mempool.failures = state.mempool.failures.saturating_add(1);
+                    state.mempool.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+                    state.mempool.error = Some(error);
+                }
             }
         }
         AppEvent::IdentityOffers { identity, result } => {
@@ -10469,6 +10543,7 @@ fn replace_navigation_root(stack: &mut Vec<Screen>, current: &mut Screen, screen
 fn pop_screen(state: &mut AppState) {
     state.screen = state.screen_stack.pop().unwrap_or(Screen::Dashboard);
     if matches!(state.screen, Screen::Mempool) {
+        state.mempool.retry_at = None;
         state.mempool.needs_refresh = true;
     }
 }
@@ -11806,7 +11881,9 @@ fn render(
             }
             Screen::Mempool => render_mempool(frame, config, theme, state, now, layout[3]),
             Screen::Marketplace => render_marketplace(frame, theme, state, layout[3]),
-            Screen::Charts(view) => chart_ui::render(frame, theme, view, layout[3]),
+            Screen::Charts(view) => chart_ui::render(frame, theme, view, layout[3], |address| {
+                identity_display_value(&state.store, address, state.unmask_identity_addresses)
+            }),
             Screen::Estimate(estimate) => height_ui::render(frame, theme, estimate, layout[3]),
             Screen::Notarizations(view) => notarization_ui::render(frame, theme, view, layout[3]),
             Screen::Witnesses(view) if view.mode == ViewMode::Json => {
@@ -13156,10 +13233,14 @@ fn render_search_bar(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, are
     let icon = theme.glyph("🔎", "/");
     let icon = Span::styled(format!(" {icon} "), Style::default().fg(theme.link));
     let content = if state.search.active {
+        let width = usize::from(area.width).saturating_sub(icon.width() + 1);
+        let (before, after) =
+            input::visible_edit_text(&state.search.query, state.search.cursor, width);
         Line::from(vec![
             icon,
-            Span::raw(state.search.query.clone()),
+            Span::raw(before),
             Span::styled(" ", theme.selection_cursor()),
+            Span::raw(after),
         ])
     } else if let Some(status) = &state.search.status {
         let color = if status.error {
@@ -13207,7 +13288,9 @@ fn modal_controls(state: &AppState) -> Option<&'static str> {
         return Some("Enter save JSON | Esc cancel");
     }
     if state.search.active {
-        return Some("Enter submit search | Esc cancel | Backspace delete");
+        return Some(
+            "Enter submit search | Esc cancel | Left/Right edit | Home/End | Backspace/Delete",
+        );
     }
     if let Screen::Currencies(view) = &state.screen {
         if view.options_open {
@@ -13400,8 +13483,14 @@ fn control_help(screen: &Screen) -> &'static str {
         Screen::Currencies(_) => {
             "j/k selects currency, Enter opens, f text filter, Shift-F flags/status, F5/r refreshes, Esc back"
         }
+        Screen::Charts(view) if view.miner_reference => {
+            "j/k scroll | Enter opens address | Home/End | p/Esc back to payouts"
+        }
+        Screen::Charts(view) if view.metric == chart_ui::Metric::Miners => {
+            "1–6 chart | Tab chart/table | p pool addresses | Enter opens address | j/k payout | -/+ span | g seek | PgUp/PgDn range | Home/End | F5 refresh | Esc back"
+        }
         Screen::Charts(_) => {
-            "1/2/3/4/5 chart, v currency/z scale/t detail (fee pool), g seek height/time, j older/k newer, -/+ span, PgUp/[ older range, PgDn/] newer, Enter opens block, Home/End, F5 refresh, Esc back"
+            "1/2/3/4/5/6 chart, v currency/z scale/t detail (fee pool), g seek height/time, j older/k newer, -/+ span, PgUp/[ older range, PgDn/] newer, Enter opens block, Home/End, F5 refresh, Esc back"
         }
         Screen::Block {
             mode: ViewMode::Overview,
@@ -13654,7 +13743,7 @@ fn render_mempool(
             .last_refresh
             .map(|last| {
                 format!(
-                    "updated {} ago",
+                    "Last checked {} ago",
                     human_duration(last.elapsed().as_secs() as i64)
                 )
             })
@@ -13697,7 +13786,16 @@ fn render_mempool(
     ];
     if let Some(error) = &state.mempool.error {
         summary.push(Line::from(vec![
-            Span::styled("RPC error ", theme.negative()),
+            Span::styled(
+                format!(
+                    "Refresh failed · retrying in {}s · ",
+                    state.mempool.retry_at.map_or(0, |at| at
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64()
+                        .ceil() as u64)
+                ),
+                theme.negative(),
+            ),
             Span::raw(error.clone()),
         ]));
     }
@@ -14644,6 +14742,41 @@ fn block_tile_lines(
     lines
 }
 
+fn block_pow_hash(height: u64, raw: &Value) -> Option<&'static str> {
+    let work = match raw["validationtype"]
+        .as_str()
+        .or_else(|| raw["blocktype"].as_str())
+    {
+        Some("work" | "mined" | "proof-of-work") => true,
+        Some(_) => false,
+        None => raw["flags"]
+            .as_str()
+            .is_some_and(|flags| flags.split_whitespace().any(|flag| flag == "proof-of-work")),
+    };
+    if !work {
+        return None;
+    }
+    if height == 0 {
+        return Some("SHA-256d (genesis)");
+    }
+    // Verus CBlockHeader::GetVerusV2Hash and verusclhasher.
+    match raw["version"].as_i64()? {
+        4 => Some("VerusHash 1"),
+        0x00010004 => {
+            let solution = raw["solution"].as_str()?;
+            let descriptor = solution.get(..8)?;
+            let version = u32::from_str_radix(descriptor, 16).ok()?.swap_bytes();
+            Some(match version {
+                0..=2 => "VerusHash 2.0",
+                3 => "VerusHash 2.1",
+                4..=8 => "VerusHash 2.2",
+                9.. => "VerusHash 2.3",
+            })
+        }
+        _ => None,
+    }
+}
+
 fn render_block_view(
     frame: &mut Frame<'_>,
     config: &Config,
@@ -14664,7 +14797,7 @@ fn render_block_view(
         .map(|size| format!("{size} bytes"))
         .unwrap_or_else(|| "unknown".to_string());
     let block_tags = block_decoration_spans(theme, block, &state.store);
-    let header = Paragraph::new(vec![
+    let mut header_lines = vec![
         Line::from(vec![Span::styled("Block Header", theme.focused())]),
         Line::from(vec![
             Span::styled("Height: ", theme.muted()),
@@ -14718,9 +14851,31 @@ fn render_block_view(
             }),
         ]),
         Line::from(block_tags),
-    ])
-    .style(theme.base())
-    .wrap(Wrap { trim: true });
+    ];
+    if let Some(hash) = block_pow_hash(block.summary.height, &block.raw_json) {
+        header_lines[3].spans.extend([
+            Span::styled("   PoW hash: ", theme.muted()),
+            theme.value("PoW hash", hash, theme.base()),
+        ]);
+        if block.summary.height > 0
+            && let Some(coinbase) = block.summary.tx.first()
+            && let Some(raw) = coinbase.raw.as_ref().or_else(|| {
+                state
+                    .store
+                    .transaction(&coinbase.txid)
+                    .map(|tx| &tx.raw_json)
+            })
+            && let Some(payout) = chart_ui::miner::payout_label(raw)
+        {
+            header_lines[3].spans.extend([
+                Span::styled("   Mining payout: ", theme.muted()),
+                theme.value("mining payout", payout, theme.link()),
+            ]);
+        }
+    }
+    let header = Paragraph::new(header_lines)
+        .style(theme.base())
+        .wrap(Wrap { trim: true });
     let header_width = detail_header_content(area).width.max(1);
     let block_header_height = u16::try_from(header.line_count(header_width)).unwrap_or(u16::MAX);
     let block_layout =
@@ -19855,6 +20010,7 @@ fn setup_terminal() -> Result<Tui> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    set_numeric_keypad(&mut stdout)?;
     set_terminal_title(&mut stdout)?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
@@ -19890,6 +20046,16 @@ fn set_terminal_title(output: &mut impl io::Write) -> io::Result<()> {
     Ok(())
 }
 
+fn set_numeric_keypad(output: &mut impl io::Write) -> io::Result<()> {
+    // DECKPNM asks compatible terminals to send CR for keypad Enter.
+    // Crossterm does not decode the legacy application-keypad SS3 M sequence.
+    #[cfg(unix)]
+    execute!(output, crossterm::style::Print("\x1b>"))?;
+    #[cfg(not(unix))]
+    let _ = output;
+    Ok(())
+}
+
 fn resume_terminal(terminal: &mut Tui, mouse_capture: bool) -> Result<()> {
     enable_raw_mode()?;
     execute!(
@@ -19897,6 +20063,7 @@ fn resume_terminal(terminal: &mut Tui, mouse_capture: bool) -> Result<()> {
         EnterAlternateScreen,
         EnableBracketedPaste
     )?;
+    set_numeric_keypad(terminal.backend_mut())?;
     set_terminal_title(terminal.backend_mut())?;
     input::set_mouse_capture(terminal.backend_mut(), mouse_capture)?;
     let size = terminal.size()?;

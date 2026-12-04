@@ -127,3 +127,58 @@ mod tests {
         assert!(navigation_key(Event::Key(key)).is_none());
     }
 }
+
+pub(super) fn edit_text(text: &mut String, cursor: &mut usize, key: KeyCode) {
+    let previous = text[..*cursor]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(index, _)| index);
+    let next = *cursor + text[*cursor..].chars().next().map_or(0, char::len_utf8);
+    match key {
+        KeyCode::Left => *cursor = previous,
+        KeyCode::Right => *cursor = next,
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = text.len(),
+        KeyCode::Backspace => {
+            text.drain(previous..*cursor);
+            *cursor = previous;
+        }
+        KeyCode::Delete => {
+            text.drain(*cursor..next);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn visible_edit_text(value: &str, cursor: usize, width: usize) -> (&str, &str) {
+    use ratatui::text::Span;
+    let (before, after) = value.split_at(cursor);
+    let before_width = Span::raw(before).width();
+    let after_width = Span::raw(after).width();
+    if before_width + after_width <= width {
+        return (before, after);
+    }
+
+    fn fit_chars(chars: impl Iterator<Item = char>, room: &mut usize) -> usize {
+        let mut bytes = 0;
+        for ch in chars {
+            let columns = Span::raw(ch.encode_utf8(&mut [0; 4]) as &str).width();
+            let Some(left) = room.checked_sub(columns) else {
+                break;
+            };
+            *room = left;
+            bytes += ch.len_utf8();
+        }
+        bytes
+    }
+
+    let after_room = after_width.min(width / 2);
+    let mut before_room = width - after_room;
+    let prefix_bytes = fit_chars(before.chars().rev(), &mut before_room);
+    let mut remaining = before_room + after_room;
+    let suffix_bytes = fit_chars(after.chars(), &mut remaining);
+    (
+        &before[before.len() - prefix_bytes..],
+        &after[..suffix_bytes],
+    )
+}

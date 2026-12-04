@@ -445,6 +445,17 @@ fn render_rows(
                     && crate::zmq::setup::local_host(&config.daemon.host)
                 {
                     details.insert(2, zmq_status_line(theme, control));
+                    details.insert(
+                        3,
+                        identity_property_line(
+                            theme,
+                            "Mempool last checked",
+                            control.zmq.last_membership().map_or_else(
+                                || "Awaiting first check".into(),
+                                |at| format!("{}s ago", at.elapsed().as_secs()),
+                            ),
+                        ),
+                    );
                 }
             }
         }

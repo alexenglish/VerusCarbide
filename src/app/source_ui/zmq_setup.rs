@@ -134,7 +134,11 @@ impl Modal {
                 } else {
                     status.label()
                 };
-                format!("{} · {endpoint} · {status}", topic.name())
+                format!(
+                    "{} · {endpoint} · {status} · {}",
+                    topic.name(),
+                    control.zmq.topic_counts(topic)
+                )
             })
             .collect()
     }

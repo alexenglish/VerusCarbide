@@ -27,7 +27,7 @@ def header(height):
                   validationtype='stake' if height % 2 else 'work',
                   blocktype='staked' if height % 2 else 'mined',
                   difficulty=100.5 + height, nonce=f'{compact:064x}',
-                  version=65540, confirmations=5001-height, tx=[], size=10)
+                  version=65540, solution="07000000", confirmations=5001-height, tx=[], size=10)
     if height % 2:
         result['postarget'] = f'{target:064x}'
     if height:
@@ -60,8 +60,16 @@ class Daemon(http.server.BaseHTTPRequestHandler):
             if method == 'getblockheader' and self.server.delay:
                 time.sleep(self.server.delay)
             value = header(height)
+            if method == 'getblock' and getattr(self.server, 'mining_payouts', False):
+                value['tx'] = [f'{height + 10001:064x}']
             if method == 'getblockheader' and height == self.server.bad_height:
                 value['height'] += 1
+        elif method == 'getrawtransaction':
+            height = int(params[0], 16) - 10001
+            value = dict(txid=params[0], blockhash=block_hash(height),
+                         vin=[dict(coinbase='00')],
+                         vout=[dict(value=24, scriptPubKey=dict(type='pubkeyhash',
+                                     addresses=['synthetic-payout-a' if height % 4 else 'synthetic-payout-b']))])
         elif method == 'getcurrency':
             value = dict(currencyid=VRSC, name='VRSC', systemid=VRSC)
         body = json.dumps(dict(result=value, error=None if value is not None else
@@ -253,6 +261,7 @@ def run_seeking():
                 wait(terminal, 'heights 2940..3060')
                 terminal.key(b'\r', .25)
                 wait(terminal, 'Height: 3000 ')
+                wait(terminal, 'VerusHash 2.2')
                 terminal.key(b'\x1b', .2)
                 wait(terminal, 'Selected block 3000')
                 seek('2023-11-16', 'Date/time')  # No time means midnight UTC.
@@ -296,6 +305,18 @@ def run_seeking():
                 wait(terminal, 'Selected block 0')
                 assert 'Go to block or date/time' not in terminal.screen(), terminal.screen()
                 assert 'Approve' not in terminal.screen(), terminal.screen()
+                server.delay = 0
+                server.mining_payouts = True
+                # Use a fresh range that has no cached block bodies.
+                seek('4500')
+                wait(terminal, 'Selected block 4500')
+                terminal.key(b'6')
+                wait(terminal, 'Mining payout distribution')
+                wait(terminal, '61/61 PoW coinbases checked')
+                wait(terminal, 'synthetic-payout-a')
+                terminal.key(b'\t')
+                wait(terminal, '50.8%')
+                wait(terminal, '49.2%')
             finally:
                 terminal.close()
     finally:

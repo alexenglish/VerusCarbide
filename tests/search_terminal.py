@@ -70,7 +70,7 @@ class Daemon(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def run():
+def run(keypad_only=False):
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Daemon)
     server.calls = []
     server.history_unavailable = False
@@ -82,6 +82,25 @@ def run():
             conf.write_text(f'rpcconnect=127.0.0.1\nrpcport={server.server_port}\nrpcuser=test\nrpcpassword=test\n')
             terminal = Terminal(root, conf)
             try:
+                # Model keypad Enter when a terminal starts in application-keypad mode.
+                keypad_enter = b'\r' if b'\x1b>' in terminal.captured else b'\x1bOM'
+                screen = terminal.key(b'/1' + keypad_enter, 1)
+                assert 'Block Header' in screen and 'Height: 1 ' in screen, screen
+                # Some terminal configurations send LF for keypad Enter.
+                assert '/ 1j' in terminal.key(b'/1j'), terminal.screen()
+                screen = terminal.key(b'\x7f\n', 1)
+                assert 'Height: 1 ' in screen and 'Enter submit search' not in screen, screen
+                # Edit the middle of a query, including a multibyte pasted value.
+                terminal.key(b'/12\x1b[D\x1b[200~' + 'é'.encode() + b'\x1b[201~')
+                assert '1é 2' in terminal.screen(), terminal.screen()
+                terminal.key(b'\x1b[H\x1b[C\x1b[3~\x1b[F\x7f')
+                assert ' / 1 ' in terminal.screen(), terminal.screen()
+                screen = terminal.key(b'\r', 1)
+                assert 'Height: 1 ' in screen and 'Enter submit search' not in screen, screen
+
+                if keypad_only:
+                    return
+
                 terminal.key(b'/' + MISSING_TX.encode() + b'\r', 1)
                 screen = terminal.screen()
                 assert 'not found as a transaction' in screen, screen
@@ -130,6 +149,9 @@ def run():
 
 if __name__ == '__main__':
     import sys
+    if '--keypad-only' in sys.argv:
+        run(keypad_only=True)
+        sys.exit(0)
     if '--forecast-only' not in sys.argv:
         run()
         from time_terminal import run as run_time_checks

@@ -278,7 +278,7 @@ zmqpubrawtx=tcp://127.0.0.1:28340
 
 Hash publishers are also supported as lighter alternatives. They trigger refreshes, while raw publishers also supply binary data for local decoding. If configured, `zmqpubcheckedblock` supplies candidate block bodies that are eligible for reuse after the daemon confirms them. The dashboard's transaction pane follows confirmed transactions from all loaded block rows, and both panes update together.
 
-The dashboard shows **Listening on ZMQ for blocks** when connected to a block feed. Block notifications wake the dashboard immediately, and periodic RPC checks reconcile the chain. Without a connected block feed, the dashboard shows **RPC polling**. A connected transaction feed replaces mempool polling with RPC checks when opening or returning to the mempool and on transaction notifications, new blocks, reorgs, gaps, and reconnects. Without a connected transaction feed, the mempool returns to RPC polling. Mempool membership, fees, and entry metadata come from the local daemon. Raw feeds can eliminate calls to fetch transaction and block bodies. Detailed Verus script annotations and missing prevouts may still require hydration. Opting into ZMQ does not enable an API.
+The dashboard shows **Listening on ZMQ for blocks** when connected to a block feed. Block notifications wake the dashboard immediately, and periodic RPC checks reconcile the chain. Without a connected block feed, the dashboard shows **RPC polling**. A connected transaction feed replaces mempool polling with RPC checks when opening or returning to the mempool and on transaction notifications, new blocks, reorgs, gaps, and reconnects. While the mempool is visible, 15 seconds without a successful check triggers a hash-only membership comparison. A change triggers a verbose snapshot. Failed reads retry with delays of 1, 2, 4, then 8 seconds. F5 requests an immediate refresh. F2 shows the last successful membership check, and ZMQ setup shows per-topic receipt counts, sequences, and gaps. Without a connected transaction feed, the mempool returns to RPC polling. Mempool membership, fees, and entry metadata come from the local daemon. Raw feeds can eliminate calls to fetch transaction and block bodies. Detailed Verus script annotations and missing prevouts may still require hydration. Opting into ZMQ does not enable an API.
 
 
 Connection state lives in the platform configuration directory (`~/.config/verus-explorer-tui/config.toml` on Linux). Changes in Sources apply to the session; press `s` there to persist them. Example:
@@ -539,3 +539,22 @@ DeFi accounting keeps instruction principal, transfer custody and transaction fe
 ## Badge capitalization
 
 Use Title Case for classification badges and sentence case for status and descriptive badges. Preserve protocol spellings such as PBaaS and StakeGuard, acronyms such as ID and NFT, and the case of currency and identity names. Use typed identifiers when filtering or matching classifications.
+
+### Mining payouts
+
+Open Charts with F9 and press 6 for **Miners**. Change the span with -/+,
+page with PgUp/PgDn, or seek to a height or time with g. Tab switches
+between the distribution chart and the table of block counts and shares.
+
+The chart groups PoW coinbases by a single recognizable transparent
+destination across their positive native-value outputs. A destination may
+represent a pool, solo miner, or shared payout address. Split payouts, ambiguous payouts, and unavailable coinbases have separate
+rows. A split payout has multiple recognized destinations across its positive
+native-value outputs. Shares use all
+identified PoW blocks in the loaded range, excluding genesis. During loading,
+the checked count shows how much of the range the chart covers.
+
+Carbide attributes a block to a known pool when the positive native-value
+payouts contain exactly one distinct listed address. Multiple listed
+addresses get their own row. Pool names are inferred from payout addresses.
+Press **p** on the Miners chart or table to inspect the address-to-pool list.

@@ -177,7 +177,7 @@ fn fetch_order(indices: &[usize], selected: Option<usize>, rng: &mut impl Rng) -
     order
 }
 
-async fn read(
+pub(super) async fn read(
     client: &RpcClient,
     cache: &Cache,
     config: &Config,
@@ -196,12 +196,7 @@ async fn read(
     {
         return rpc_result_value(&raw);
     }
-    let response = client.call_with_raw::<Value>(method, params).await?;
-    anyhow::ensure!(
-        response.source_id == source,
-        "Source changed while reading fee pool"
-    );
-    Ok(response.result)
+    client.call_on(source, method, params).await
 }
 
 async fn at(
