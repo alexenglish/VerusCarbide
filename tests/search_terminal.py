@@ -90,9 +90,21 @@ def run(keypad_only=False):
                 assert '/ 1j' in terminal.key(b'/1j'), terminal.screen()
                 screen = terminal.key(b'\x7f\n', 1)
                 assert 'Height: 1 ' in screen and 'Enter submit search' not in screen, screen
+                # Moving the cursor must keep the query intact. Verify the
+                # insertion point with edits, independent of cursor colors.
+                for keys, expected in [
+                    (b'/abcd\x1b[D', 'abcd'),
+                    (b'!', 'abc!d'),
+                    (b'\x1b[HX', 'Xabc!d'),
+                    (b'\x1b[CY', 'XaYbc!d'),
+                    (b'\x1b[FZ', 'XaYbc!dZ'),
+                ]:
+                    screen = terminal.key(keys)
+                    assert '/ ' + expected in screen, screen
+                terminal.key(b'\x1b')
                 # Edit the middle of a query, including a multibyte pasted value.
                 terminal.key(b'/12\x1b[D\x1b[200~' + 'é'.encode() + b'\x1b[201~')
-                assert '1é 2' in terminal.screen(), terminal.screen()
+                assert '1é2' in terminal.screen(), terminal.screen()
                 terminal.key(b'\x1b[H\x1b[C\x1b[3~\x1b[F\x7f')
                 assert ' / 1 ' in terminal.screen(), terminal.screen()
                 screen = terminal.key(b'\r', 1)

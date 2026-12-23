@@ -619,6 +619,8 @@ fn snapshot_label(snapshot: &CurrencySnapshot, height: &impl Fn(u64) -> String) 
 
 // CCurrencyDefinition::EOptions, src/pbaas/crosschainrpc.h (daemon 1.2.18).
 pub(super) const OPTION_FRACTIONAL: u64 = 1;
+const OPTION_GATEWAY: u64 = 0x80;
+pub(super) const OPTION_PBAAS: u64 = 0x100;
 pub(super) const OPTION_TAGS: &[(u64, &str)] = &[
     (OPTION_FRACTIONAL, "Fractional"),
     (2, "Restricted ID issuance"),
@@ -627,13 +629,28 @@ pub(super) const OPTION_TAGS: &[(u64, &str)] = &[
     (0x10, "Referrer required"),
     (0x20, "Token"),
     (0x40, "Single currency"),
-    (0x80, "Gateway"),
-    (0x100, "PBaaS chain"),
+    (OPTION_GATEWAY, "Gateway"),
+    (OPTION_PBAAS, "PBaaS chain"),
     (0x200, "Gateway converter"),
     (0x400, "Gateway name control"),
     (0x800, "NFT"),
     (0x1000, "No ID issuance"),
 ];
+
+impl View {
+    pub(super) fn shows_notarizations(&self) -> bool {
+        let (Some(id), Some(definition)) = (&self.id, &self.definition) else {
+            return false;
+        };
+        // A PBaaS observer can also notarize its parent, whose definition
+        // can predate the PBaaS option flag.
+        id != &self.system
+            && (definition["options"]
+                .as_u64()
+                .is_some_and(|flags| flags & (OPTION_GATEWAY | OPTION_PBAAS) != 0)
+                || notarization_ui::is_parent(id))
+    }
+}
 
 pub(super) fn option_tags(definition: &Value) -> Vec<String> {
     let Some(options) = definition["options"].as_u64() else {
@@ -752,11 +769,13 @@ fn rows_display(
         format!("Launch status (observed): {}", status.label()),
         None,
     ));
-    rows.extend(notarization_ui::summary(
-        &view.notarizations,
-        &view.system,
-        theme,
-    ));
+    if view.shows_notarizations() {
+        rows.extend(notarization_ui::summary(
+            &view.notarizations,
+            &view.system,
+            theme,
+        ));
+    }
     rows.push(("Definition".into(), None));
     for chunk in option_tags(definition).chunks(3) {
         rows.push((format!("Configuration: {}", chunk.join(" | ")), None));
@@ -1458,12 +1477,37 @@ mod tests {
     }
 
     #[test]
+    fn cross_chain_summary_requires_a_distinct_chain_or_gateway() {
+        let Screen::Currency(mut view) = screen("vETH".into(), "VRSC".into()) else {
+            unreachable!()
+        };
+        view.id = Some(notarization_ui::VETH_SYSTEM_ID.into());
+        assert!(!view.shows_notarizations());
+        for options in [0, OPTION_FRACTIONAL, 0x20, 0x201, 0x400, 0x800] {
+            view.definition = Some(json!({"options":options}));
+            assert!(!view.shows_notarizations());
+            assert!(
+                !rows(&view)
+                    .iter()
+                    .any(|(_, link)| matches!(link, Some(Link::Notarizations)))
+            );
+        }
+        for options in [OPTION_GATEWAY, OPTION_PBAAS, OPTION_PBAAS | 8] {
+            view.definition = Some(json!({"options":options}));
+            assert!(view.shows_notarizations());
+        }
+        view.system = view.id.clone().unwrap();
+        assert!(!view.shows_notarizations());
+    }
+
+    #[test]
     fn currency_header_and_sections_have_distinct_styles() {
         let Screen::Currency(mut view) =
-            screen("VRSC".into(), "i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV".into())
+            screen("VRSC".into(), "iHog9UCTrn95qpUBFCZ7kKz7qWdMA8MQ6N".into())
         else {
             unreachable!()
         };
+        view.id = Some("i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV".into());
         view.definition = Some(
             json!({"currencyid":"i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV", "name":"VRSC", "options":256}),
         );

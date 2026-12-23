@@ -97,6 +97,8 @@ pub struct Control {
     // State and generation change atomically so revocation cannot issue a fresh ticket.
     authorization: AtomicU64,
     pub visible: std::sync::atomic::AtomicBool,
+    // A reversed notarization perspective needs the tip, without dashboard hydration.
+    pub notarization_visible: std::sync::atomic::AtomicBool,
     pub expected: std::sync::OnceLock<(crate::world::SystemId, Network)>,
     pub permits: tokio::sync::Semaphore,
     pub verified: tokio::sync::Mutex<bool>,
@@ -113,6 +115,7 @@ impl Default for Control {
             reconciliation_heights: Default::default(),
             authorization: AtomicU64::new(1),
             visible: false.into(),
+            notarization_visible: false.into(),
             expected: Default::default(),
             verified: Default::default(),
             permits: tokio::sync::Semaphore::new(2),
@@ -213,7 +216,9 @@ impl Control {
     }
     pub fn polling(&self) -> bool {
         self.state() == ConnectionState::Monitored
-            || (self.state() == ConnectionState::Enabled && self.visible.load(Ordering::Acquire))
+            || (self.state() == ConnectionState::Enabled
+                && (self.visible.load(Ordering::Acquire)
+                    || self.notarization_visible.load(Ordering::Acquire)))
     }
 }
 
@@ -599,6 +604,7 @@ fn config_from_file(
             }),
         user: values.get("rpcuser").cloned(),
         password: values.get("rpcpassword").cloned(),
+        notification_oracle: values.get("notificationoracle").cloned(),
         config_file: Some(path.into()),
         observations: None,
         control: Arc::default(),

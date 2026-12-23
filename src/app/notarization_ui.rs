@@ -6,7 +6,7 @@ use std::sync::Mutex;
 const HEADER_HEIGHT: u16 = 4;
 const EVIDENCE_HEIGHT: u16 = 6;
 const ROW_HEIGHT: u16 = 4;
-const VETH_SYSTEM_ID: &str = "i9nwxtKuVYX4MSbeULLiK2ttVi6rUEhh4X";
+pub(super) const VETH_SYSTEM_ID: &str = "i9nwxtKuVYX4MSbeULLiK2ttVi6rUEhh4X";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Perspective {
@@ -212,6 +212,8 @@ enum Load {
 
 #[derive(Debug, Default)]
 struct Snapshot {
+    requested_tip: Option<u64>,
+    refreshing: bool,
     generation: u64,
     stamps: Vec<Stamp>,
     load: Load,
@@ -274,6 +276,12 @@ fn parent_id(testnet: bool) -> Option<String> {
         .map(String::from)
 }
 
+pub(super) fn is_parent(id: &str) -> bool {
+    static PARENTS: std::sync::LazyLock<[Option<String>; 2]> =
+        std::sync::LazyLock::new(|| [parent_id(false), parent_id(true)]);
+    PARENTS.iter().flatten().any(|parent| parent == id)
+}
+
 pub(super) fn browser(
     view: &currency_ui::View,
     config: &Config,
@@ -292,7 +300,7 @@ pub(super) fn browser(
     let definition_is_child = view.definition.as_ref().is_some_and(|def| {
         def["options"]
             .as_u64()
-            .is_some_and(|flags| flags & 0x100 != 0)
+            .is_some_and(|flags| flags & currency_ui::OPTION_PBAAS != 0)
             && def["systemid"].as_str() == Some(subject.as_str())
     });
     if (observer == parent && subject != parent && definition_is_child)
@@ -362,12 +370,33 @@ enum Lookup {
     Transaction(OutpointRef),
 }
 
+// Only the foreground object can request a tip subscription. Each retained
+// feed remembers the tip it fetched so returning after several blocks costs
+// one read. The normal chain worker handles both ZMQ and RPC fallback.
+pub(super) fn visible_observer(state: &AppState) -> Option<&str> {
+    match &state.screen {
+        Screen::Currency(view) if view.mode == ViewMode::Overview && view.shows_notarizations() => {
+            Some(&view.system)
+        }
+        Screen::Notarizations(view) => Some(&view.perspectives[view.active].0.observer),
+        Screen::Transaction {
+            txid,
+            mode: ViewMode::Overview,
+            notarization: Some(context),
+            ..
+        } if state.store.transaction(txid).is_some() => Some(&context.perspective.observer),
+        Screen::Witnesses(view) => view.pending_observer(),
+        _ => None,
+    }
+}
+
 pub(super) fn drive(
     state: &mut AppState,
     config: &Config,
     configs: &[Config],
     tx: &UnboundedSender<AppEvent>,
     height: u16,
+    tip: Option<u64>,
 ) -> bool {
     let (perspective, feed, selection) = match &mut state.screen {
         Screen::Currency(view) if view.mode == ViewMode::Overview => {
@@ -383,6 +412,10 @@ pub(super) fn drive(
                 None,
             )
         }
+        Screen::Transaction {
+            notarization: Some(context),
+            ..
+        } => (context.perspective.clone(), context.feed.clone(), None),
         Screen::Notarizations(view) => {
             let (p, feed) = &view.perspectives[view.active];
             let snapshot = feed.0.lock().unwrap();
@@ -411,7 +444,18 @@ pub(super) fn drive(
         };
     }
     let generation = snapshot.generation;
-    if matches!(snapshot.load, Load::Idle) {
+    if snapshot.refreshing || matches!(snapshot.load, Load::Loading) {
+        return false;
+    }
+    let changed = tip
+        .zip(snapshot.requested_tip)
+        .is_some_and(|(new, old)| new != old);
+    if matches!(snapshot.load, Load::Idle) || changed {
+        snapshot.requested_tip = tip;
+        // Keep the previous rows interactive during an automatic refresh.
+        snapshot.generation = snapshot.generation.wrapping_add(1);
+        let generation = snapshot.generation;
+        snapshot.busy = false;
         let Some(source) = connection(configs, network, &perspective.observer) else {
             snapshot.load = Load::Unavailable;
             return true;
@@ -425,7 +469,11 @@ pub(super) fn drive(
             })
             .map(Stamp::new)
             .collect();
-        snapshot.load = Load::Loading;
+        if matches!(snapshot.load, Load::Ready { .. }) {
+            snapshot.refreshing = true;
+        } else {
+            snapshot.load = Load::Loading;
+        }
         drop(snapshot);
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -437,11 +485,34 @@ pub(super) fn drive(
                 Ok(None) => Load::NoData,
                 Err(_) => Load::Unavailable,
             };
-            feed.update(generation, &tx, |s| s.load = load);
+            feed.update(generation, &tx, |s| {
+                s.refreshing = false;
+                // Keep immutable known inclusions only for this source and graph.
+                if let (Load::Ready { source: old, .. }, Load::Ready { graph, source }) =
+                    (&s.load, &load)
+                    && old == source
+                {
+                    let blocks = graph
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.block.as_ref())
+                        .collect::<HashSet<_>>();
+                    s.headers.retain(|(system, hash), check| {
+                        system == &perspective.observer
+                            && blocks.contains(hash)
+                            && matches!(check, Check::Found { .. })
+                    });
+                } else {
+                    s.headers.clear();
+                }
+                s.transactions.clear();
+                s.load = load;
+            });
         });
         return true;
     }
-    if snapshot.busy {
+    snapshot.requested_tip = tip.or(snapshot.requested_tip);
+    if snapshot.busy || matches!(state.screen, Screen::Transaction { .. }) {
         return false;
     }
     let Load::Ready { graph, source } = &snapshot.load else {
@@ -838,6 +909,47 @@ fn source_label(source: &str) -> String {
 }
 
 impl View {
+    fn witness_selection(&self) -> Option<(OutpointRef, String, bool)> {
+        let (perspective, feed) = &self.perspectives[self.active];
+        let snapshot = feed.0.lock().unwrap();
+        let Load::Ready { graph, source } = &snapshot.load else {
+            return None;
+        };
+        if !snapshot.stamps.iter().all(Stamp::current) {
+            return None;
+        }
+        let row = graph.rows.get(self.selected[self.active])?;
+        if row.synthetic {
+            return None;
+        }
+        let root = row.outpoint(&perspective.observer)?;
+        let confirmed = graph
+            .confirmed
+            .and_then(|i| graph.rows.get(i))
+            .and_then(|r| r.outpoint(&perspective.observer))
+            .as_ref()
+            == Some(&root);
+        Some((root, source.clone(), confirmed))
+    }
+
+    pub(super) fn has_witness_target(&self) -> bool {
+        self.witness_selection().is_some()
+    }
+
+    pub(super) fn witnesses(&self, configs: &[Config], network: bool) -> Option<Screen> {
+        let (root, source, confirmed) = self.witness_selection()?;
+        let perspective = &self.perspectives[self.active].0;
+        let config = connection(configs, network, &perspective.observer)?;
+        let view = witness_ui::View::from_browser(
+            root,
+            config,
+            source,
+            perspective.subject.clone(),
+            confirmed,
+        );
+        Some(Screen::Witnesses(Box::new(view)))
+    }
+
     pub(super) fn has_perspectives(&self) -> bool {
         self.perspectives.len() > 1
     }
@@ -855,6 +967,7 @@ pub(super) enum Navigation {
 #[derive(Debug, Clone)]
 pub(super) struct TransactionContext {
     pub target: OutpointRef,
+    perspective: Perspective,
     observer: String,
     feed: Feed,
 }
@@ -969,6 +1082,7 @@ pub(super) fn key(view: &mut View, key: KeyCode, height: u16) -> (bool, Option<N
                                 true,
                                 Some(Navigation::Transaction(TransactionContext {
                                     target,
+                                    perspective: perspective.clone(),
                                     observer: view.name(&perspective.observer).into(),
                                     feed: feed.clone(),
                                 })),

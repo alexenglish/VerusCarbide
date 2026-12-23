@@ -32,6 +32,7 @@ pub struct DaemonConfig {
     pub user: Option<String>,
     pub password: Option<String>,
     pub config_file: Option<PathBuf>,
+    pub notification_oracle: Option<String>,
     pub background: bool,
     pub api_pool: std::sync::Arc<crate::sources::ApiPool>,
     pub control: std::sync::Arc<crate::sources::Control>,
@@ -93,6 +94,7 @@ impl Config {
                     .rpc_password
                     .clone()
                     .or_else(|| get_any(&file_values, &["rpcpassword"])),
+                notification_oracle: file_values.get("notificationoracle").cloned(),
                 config_file,
                 observations: None,
                 control: Default::default(),

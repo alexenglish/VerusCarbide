@@ -103,6 +103,7 @@ pub enum TransactionTag {
     NameCommitment,
     IdentityRegistration,
     IdentityUpdate,
+    OracleUpdate,
     Output(OutputTag),
     ConsumptionBurn,
     StakeGuardEnforcement,
@@ -120,6 +121,7 @@ impl TransactionTag {
             Self::NameCommitment => "Name Commitment",
             Self::IdentityRegistration => "Identity Registration",
             Self::IdentityUpdate => "Identity Update",
+            Self::OracleUpdate => "Oracle Update",
             Self::Output(tag) => tag.kind.label(),
             Self::ConsumptionBurn => "Consumption Burn",
             Self::StakeGuardEnforcement => "StakeGuard Enforcement",
@@ -183,7 +185,7 @@ impl BlockSummary {
     pub fn production_kind(&self) -> BlockProductionKind {
         if let Some(blocktype) = self.blocktype.as_deref() {
             let blocktype = blocktype.to_ascii_lowercase();
-            if blocktype.contains("stake") {
+            if blocktype.contains("stake") || blocktype == "minted" {
                 return BlockProductionKind::Staked;
             }
             if blocktype.contains("mine") {

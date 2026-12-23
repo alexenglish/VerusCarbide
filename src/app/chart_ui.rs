@@ -1300,9 +1300,6 @@ fn number(value: f64) -> String {
 }
 // Uniform, rounded tick values keep labels and grid lines on the same scale.
 fn y_ticks(data: &[(f64, f64)], metric: Metric, count: usize) -> Vec<f64> {
-    if metric == Metric::Balance {
-        return vec![0.0, 0.5, 1.0];
-    }
     let low = if matches!(metric, Metric::Interval | Metric::FeePool) {
         0.0
     } else {
@@ -1434,13 +1431,30 @@ fn plot_bounds(page: &Page, metric: Metric) -> (u64, u64) {
     }
 }
 
-fn balance_label(value: f64) -> String {
-    if value == 0.0 {
-        "Mined".into()
-    } else if value == 1.0 {
-        "Staked".into()
+const MINED_LANE: f64 = 0.10;
+const STAKED_LANE: f64 = 0.90;
+const TREND_BOTTOM: f64 = 0.20;
+const TREND_TOP: f64 = 0.80;
+
+fn balance_half_range(shares: impl Iterator<Item = f64>) -> u32 {
+    // Both rolling windows are exact to a tenth of a percentage point.
+    let deviation = shares
+        .map(|share| ((share - 0.5).abs() * 1000.0).round() as u32)
+        .max()
+        .unwrap_or(0);
+    (deviation.div_ceil(50) * 5).clamp(5, 50)
+}
+
+fn balance_trend_y(share: f64, half_range: u32) -> f64 {
+    let deviation = (share - 0.5) / (f64::from(half_range) / 100.0);
+    0.5 + deviation * (TREND_TOP - TREND_BOTTOM) / 2.0
+}
+
+fn balance_marker_y(production: f64) -> f64 {
+    if production == 0.0 {
+        MINED_LANE
     } else {
-        "50/50".into()
+        STAKED_LANE
     }
 }
 
@@ -1638,7 +1652,7 @@ fn render_chart(
     );
     // Negative timestamp differences remain inspectable; the interval plot starts
     // at zero and never invents zero-valued points for those negative intervals.
-    let data: Vec<_> = page
+    let mut data: Vec<_> = page
         .samples
         .iter()
         .filter_map(|s| {
@@ -1659,7 +1673,7 @@ fn render_chart(
         })
         .collect();
     let selected = view.selected_sample();
-    let focus: Vec<_> = selected
+    let mut focus: Vec<_> = selected
         .and_then(|s| {
             (if view.metric == Metric::FeePool && view.pool_currency == 2 {
                 s.pool.map(|p| p[1] as f64 / 100_000_000.0)
@@ -1678,16 +1692,32 @@ fn render_chart(
         })
         .into_iter()
         .collect();
-    let averages = if view.metric == Metric::Balance {
+    let mut averages = if view.metric == Metric::Balance {
         balance_segments(page, 0)
     } else {
         average_segments(page, view.metric)
     };
-    let long_trend = if view.metric == Metric::Balance {
+    let mut long_trend = if view.metric == Metric::Balance {
         balance_segments(page, 1)
     } else {
         Vec::new()
     };
+    let balance_range = (view.metric == Metric::Balance).then(|| {
+        let range = balance_half_range(
+            averages
+                .iter()
+                .chain(&long_trend)
+                .flatten()
+                .map(|(_, share)| *share),
+        );
+        for (_, y) in averages.iter_mut().chain(&mut long_trend).flatten() {
+            *y = balance_trend_y(*y, range);
+        }
+        for (_, y) in data.iter_mut().chain(&mut focus) {
+            *y = balance_marker_y(*y);
+        }
+        range
+    });
     let (x_first, x_last) = plot_bounds(page, view.metric);
     let x_labels = x_ticks(x_first, x_last, if area.width >= 100 { 5 } else { 3 })
         .into_iter()
@@ -1724,7 +1754,9 @@ fn render_chart(
     let mut scale_data = data.clone();
     scale_data.extend(pool_lines.iter().flatten().flatten().copied());
     scale_data.extend(averages.iter().flatten().copied());
-    let ticks = if view.metric == Metric::FeePool && view.pool_log {
+    let ticks = if balance_range.is_some() {
+        vec![TREND_BOTTOM, 0.5, TREND_TOP]
+    } else if view.metric == Metric::FeePool && view.pool_log {
         fee_pool::log_ticks(&scale_data, if rows[3].height >= 12 { 5 } else { 3 })
     } else {
         y_ticks(
@@ -1737,19 +1769,36 @@ fn render_chart(
             if rows[3].height >= 12 { 5 } else { 3 },
         )
     };
-    // Pad binary production levels so mined/staked sit at 1/3 and 2/3 height.
-    // Trend shares keep the same scale, with 50/50 at the vertical center.
-    let min = if view.metric == Metric::Balance {
-        -1.0
+    let (min, max) = if balance_range.is_some() {
+        (0.0, 1.0)
     } else {
-        ticks[0]
-    };
-    let max = if view.metric == Metric::Balance {
-        2.0
-    } else {
-        *ticks.last().unwrap()
+        (ticks[0], *ticks.last().unwrap())
     };
     let step = ticks[1] - ticks[0];
+    let y_labels = if let Some(range) = balance_range {
+        let mut labels = vec![
+            (MINED_LANE, "Mined".to_owned()),
+            (0.5, "50/50".to_owned()),
+            (STAKED_LANE, "Staked".to_owned()),
+        ];
+        if rows[3].height >= 14 {
+            labels.insert(1, (TREND_BOTTOM, format!("{}%", 50 - range)));
+            labels.insert(3, (TREND_TOP, format!("{}%", 50 + range)));
+        }
+        labels
+    } else {
+        ticks
+            .iter()
+            .map(|&tick| {
+                let label = if view.metric == Metric::FeePool && view.pool_log {
+                    fee_pool::axis_label(tick)
+                } else {
+                    tick_label(tick, step)
+                };
+                (tick, label)
+            })
+            .collect()
+    };
     let grid: Vec<_> = ticks
         .iter()
         .map(|y| vec![(x_first as f64, *y), (x_last as f64, *y)])
@@ -1757,10 +1806,15 @@ fn render_chart(
     let mut datasets: Vec<_> = grid
         .iter()
         .map(|line| {
+            let color = if balance_range.is_some() && line[0].1 == 0.5 {
+                theme.muted
+            } else {
+                grid_color(theme)
+            };
             Dataset::default()
                 .marker(Marker::Dot)
                 .graph_type(GraphType::Line)
-                .style(Style::default().fg(grid_color(theme)))
+                .style(Style::default().fg(color))
                 .data(line)
         })
         .collect();
@@ -1838,7 +1892,7 @@ fn render_chart(
             .y_axis(
                 Axis::default()
                     .title(if view.metric == Metric::Balance {
-                        "Block type"
+                        "Staked share"
                     } else if view.metric == Metric::FeePool {
                         if view.pool_log {
                             "Log-like coins"
@@ -1855,19 +1909,9 @@ fn render_chart(
                     .style(theme.muted())
                     .bounds([min, max])
                     .labels(
-                        ticks
+                        y_labels
                             .iter()
-                            .map(|value| {
-                                if view.metric == Metric::Balance {
-                                    balance_label(*value)
-                                } else {
-                                    if view.metric == Metric::FeePool && view.pool_log {
-                                        fee_pool::axis_label(*value)
-                                    } else {
-                                        tick_label(*value, step)
-                                    }
-                                }
-                            })
+                            .map(|(_, label)| label.clone())
                             .collect::<Vec<_>>(),
                     ),
             ),
@@ -1877,21 +1921,11 @@ fn render_chart(
     // pixel positions. Align labels to the actual grid projection at every size.
     if rows[3].height > 4 && rows[3].width > 5 {
         let inner = plot_frame(theme).inner(rows[3]);
-        let labels = ticks
+        let label_width = (y_labels
             .iter()
-            .map(|v| {
-                if view.metric == Metric::Balance {
-                    balance_label(*v)
-                } else {
-                    if view.metric == Metric::FeePool && view.pool_log {
-                        fee_pool::axis_label(*v)
-                    } else {
-                        tick_label(*v, step)
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-        let label_width = (labels.iter().map(String::len).max().unwrap_or(0) as u16)
+            .map(|(_, label)| label.len())
+            .max()
+            .unwrap_or(0) as u16)
             .max(
                 x_labels
                     .first()
@@ -1902,7 +1936,7 @@ fn render_chart(
         let labels_area = Rect::new(inner.x, inner.y, label_width, height);
         frame.render_widget(Clear, labels_area);
         frame.render_widget(Paragraph::new("").style(theme.base()), labels_area);
-        for (tick, label) in ticks.iter().zip(labels) {
+        for (tick, label) in y_labels {
             let y = inner.y
                 + (((max - tick) / (max - min)) * f64::from(height.saturating_sub(1))).round()
                     as u16;
@@ -1934,8 +1968,13 @@ fn render_chart(
         }
     };
     let detail = if let Some(sample) = selected {
+        let label = match view.metric {
+            Metric::Interval => "Time since parent (s)",
+            Metric::Mining | Metric::Staking => view.metric.label(),
+            _ => "Value",
+        };
         format!(
-            "Selected block {} | {} | {}\nValue {}\n{}\n{}",
+            "Selected block {} | {} | {}\n{label} {}\n{}\n{}",
             sample.height,
             theme.format_time(sample.time),
             sample.production,
@@ -2101,12 +2140,15 @@ fn render_chart(
                 },
             )),
         ])
-    } else if view.metric == Metric::Balance && view.error.is_none() {
+    } else if let Some(range) = balance_range.filter(|_| view.error.is_none()) {
         Paragraph::new(Line::from(vec![
-            Span::styled("Dots: mined / staked  ", theme.link()),
+            Span::styled(
+                format!("Staked share {}–{}%  ", 50 - range, 50 + range),
+                theme.muted(),
+            ),
             Span::styled("100 blocks  ", theme.positive()),
             Span::styled("1000 blocks  ", theme.warning()),
-            Span::styled("Center: 50/50", theme.muted()),
+            Span::styled("Dots: mined / staked", theme.link()),
         ]))
     } else if view.metric != Metric::Interval && view.error.is_none() && rejected.is_empty() {
         Paragraph::new(Line::from(vec![
@@ -2852,7 +2894,7 @@ mod tests {
     }
 
     #[test]
-    fn balance_render_has_fixed_binary_axis_time_coordinates_and_both_counts() {
+    fn balance_render_has_fitted_trends_time_coordinates_and_both_counts() {
         let headers = (0..1500)
             .rev()
             .map(|height| {
@@ -2883,7 +2925,12 @@ mod tests {
             (1_700_060_000, 1_700_089_940)
         );
         assert_eq!(plot_x(&page.samples[1], Metric::Balance), 1_700_060_060.0);
-        assert_eq!(y_ticks(&[], Metric::Balance, 5), vec![0.0, 0.5, 1.0]);
+        assert_eq!(balance_half_range(std::iter::empty()), 5);
+        assert_eq!(balance_half_range([0.49, 0.51].into_iter()), 5);
+        assert_eq!(balance_half_range([0.46, 0.57].into_iter()), 10);
+        assert_eq!(balance_half_range([0.0, 0.95].into_iter()), 50);
+        assert_eq!(balance_trend_y(0.5, 5), 0.5);
+        assert!((balance_trend_y(0.51, 5) - 0.56).abs() < 1e-9);
         let theme = Theme::desert(crate::cli::EmojiMode::Off);
         for (width, height) in [(160, 40), (100, 28), (80, 24)] {
             let mut terminal =
@@ -2905,6 +2952,7 @@ mod tests {
                 "Time",
                 "100 blocks: 25 mined / 75 staked",
                 "1000 blocks: 250 mined / 750 staked",
+                "Staked share 25–75%",
             ] {
                 assert!(
                     text.contains(label),

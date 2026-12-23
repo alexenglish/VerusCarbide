@@ -35,6 +35,7 @@ pub enum Kind {
     Identity,
     Currency,
     Notarizations,
+    Waterfall,
 }
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -45,6 +46,7 @@ impl Kind {
             Self::Address => "address",
             Self::Identity => "identity",
             Self::Currency => "currency",
+            Self::Waterfall => "waterfall",
             Self::Notarizations => "notarizations",
         }
     }
@@ -59,6 +61,10 @@ pub struct Bookmark {
     pub description: String,
     pub created_at: u64,
 }
+pub(crate) fn waterfall_query(query: &str) -> bool {
+    matches!(query.trim(), "🐰" | "🐇")
+}
+
 impl Bookmark {
     pub fn new(
         system_id: SystemId,
@@ -89,6 +95,10 @@ impl Bookmark {
     /// Store the RPC target separately from bookmark and search notation.
     /// Legacy bookmarks are normalized in memory when read.
     fn normalize_target(&mut self) {
+        if matches!(self.kind, Kind::Auto | Kind::Waterfall) && waterfall_query(&self.target) {
+            self.kind = Kind::Waterfall;
+            self.target = "🐇".into();
+        }
         if self.kind == Kind::Auto
             && let Some(target) = self.target.strip_prefix("notarizations:")
         {
@@ -129,6 +139,7 @@ impl Bookmark {
                         | ObjectRoute::BlockTime(_)
                         | ObjectRoute::Estimate(_)
                 ),
+                Kind::Waterfall => waterfall_query(&self.target),
                 Kind::Block => matches!(route, ObjectRoute::BlockHeight(_) | ObjectRoute::Hash(_)),
                 Kind::Transaction => matches!(route, ObjectRoute::Hash(_)),
                 Kind::Address => matches!(route, ObjectRoute::Address(_)),
@@ -168,6 +179,7 @@ impl Bookmark {
             vec![json!(self.target.to_ascii_lowercase()), json!(1)],
         );
         match kind {
+            Kind::Waterfall => Vec::new(),
             Kind::Auto => vec![tx, block],
             Kind::Transaction => vec![tx],
             Kind::Block => vec![block],

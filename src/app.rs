@@ -16,6 +16,7 @@ mod job_control;
 mod json_dates;
 mod marketplace_trace;
 mod notarization_ui;
+mod oracle;
 mod peer_controls;
 mod registration_payments;
 mod reorg_ui;
@@ -23,6 +24,7 @@ mod scroll_view;
 mod source_ui;
 mod token_control;
 mod ui_timing;
+mod waterfall;
 mod witness_ui;
 use std::fs;
 use std::io::{self, Stdout};
@@ -240,6 +242,7 @@ struct TransactionActions {
 
 #[derive(Debug, Clone, Default)]
 struct ObjectStore {
+    oracle: Option<oracle::Oracle>,
     transaction_actions: Option<TransactionActions>,
     workspace_system: Option<crate::world::SystemId>,
     stale_identities: HashSet<String>,
@@ -631,6 +634,7 @@ enum Screen {
     Bytes(byte_view::View),
     Currencies(Box<currency_browser::View>),
     Charts(Box<chart_ui::View>),
+    Waterfall(Box<waterfall::View>),
     Estimate(Box<crate::block_forecast::Estimate>),
     Block {
         target: BlockTarget,
@@ -689,6 +693,12 @@ enum ViewMode {
 
 #[derive(Debug)]
 enum AppEvent {
+    WaterfallBlock {
+        request: Arc<()>,
+        control: Arc<crate::sources::Control>,
+        generation: u64,
+        block: Option<Box<BlockRecord>>,
+    },
     NotarizationChanged,
     MarketplaceSearch {
         funding: String,
@@ -1591,6 +1601,12 @@ fn create_session(
     let (observation_tx, mut observation_rx) = unbounded_channel::<RpcObservation>();
     config.daemon.observations = Some(observation_tx);
     store.workspace_system = config.chain.system_id.get().cloned();
+    store.oracle = store.workspace_system.as_ref().and_then(|system| {
+        oracle::Oracle::new(
+            system.as_ref(),
+            config.daemon.notification_oracle.as_deref(),
+        )
+    });
     store.chain.reconciled = Some(Default::default());
     store.chain.reconciling = true;
     let event_tx = tx.clone();
@@ -4147,7 +4163,21 @@ fn run_loop(
     let mut activity_needs_update = true;
     let mut background_cursor = 0;
     let timing = ui_timing::Timing::open()?;
+    let mut last_active = active;
     loop {
+        if last_active != active {
+            for index in [last_active, active] {
+                let session = &mut sessions[index];
+                if matches!(session.state.screen, Screen::Waterfall(_)) {
+                    session.state.screen = waterfall::screen();
+                    session.state.mempool.needs_refresh = true;
+                    if index == active {
+                        session.config.daemon.control.zmq.refresh_chain();
+                    }
+                }
+            }
+            last_active = active;
+        }
         if let Some(job) = job_control {
             if job.suspended() {
                 std::thread::sleep(Duration::from_millis(10));
@@ -4795,7 +4825,16 @@ fn run_loop(
                             .visible
                             .store(false, std::sync::atomic::Ordering::Release);
                         current = chain_index;
-                        if matches!(
+                        if matches!(state.screen, Screen::Waterfall(_)) && active != current {
+                            pop_screen(state);
+                            active = current;
+                            let destination = &mut sessions[active].state;
+                            destination.auxiliary = None;
+                            destination.help_return = None;
+                            destination.search.active = false;
+                            cancel_search(destination);
+                            push_screen(destination, waterfall::screen());
+                        } else if matches!(
                             state.screen,
                             Screen::Dashboard | Screen::Mempool | Screen::Marketplace
                         ) || state.auxiliary.is_some()
@@ -4970,6 +5009,12 @@ fn run_loop(
             {
                 continue;
             }
+            if state.auxiliary.is_none()
+                && let Screen::Waterfall(view) = &mut state.screen
+                && view.key(key.code, size.height)
+            {
+                continue;
+            }
             if key.code == KeyCode::Char('D') && !text_input_active(state) && !bookmarks.editing() {
                 let mut display = theme.heights.borrow_mut();
                 display.dates = !display.dates;
@@ -5123,6 +5168,10 @@ fn run_loop(
             {
                 if matches!(state.screen, Screen::Witnesses(_)) {
                     pop_screen(state);
+                } else if let Screen::Notarizations(view) = &state.screen {
+                    if let Some(screen) = view.witnesses(&registry.configs, config.chain.testnet) {
+                        push_screen(state, screen);
+                    }
                 } else if let Screen::Transaction {
                     txid,
                     selected_flow,
@@ -5880,6 +5929,7 @@ fn run_loop(
                     config.chain.system_id =
                         Arc::new(std::sync::OnceLock::from(bookmark.system_id.clone()));
                     config.daemon.config_file = None;
+                    config.daemon.notification_oracle = None;
                     config.daemon.user = None;
                     config.daemon.password = None;
                     config.daemon.host = "127.0.0.1".into();
@@ -6428,7 +6478,45 @@ fn run_loop(
             .collect::<Vec<_>>();
         let current_config = sessions[current].config.clone();
         let current_tip = sessions[current].state.tip.clone();
-        redraw |= update_witness_view(sessions, active);
+        let object_visible = !bookmarks.open
+            && !sources_open
+            && !links_open
+            && defi.is_none()
+            && investigation.is_none()
+            && sessions[active].state.auxiliary.is_none();
+        let observer = object_visible
+            .then(|| notarization_ui::visible_observer(&sessions[active].state))
+            .flatten();
+        let mut observer_tip = None;
+        for candidate in sessions.iter() {
+            let observing = observer.is_some_and(|system| {
+                candidate.config.chain.testnet == sessions[active].config.chain.testnet
+                    && candidate
+                        .config
+                        .chain
+                        .system_id
+                        .get()
+                        .is_some_and(|id| id.as_ref() == system)
+            });
+            candidate
+                .config
+                .daemon
+                .control
+                .notarization_visible
+                .store(observing, Ordering::Release);
+            if observing {
+                observer_tip = candidate
+                    .state
+                    .store
+                    .chain
+                    .height
+                    .or(candidate.state.tip.height);
+            }
+        }
+        let show_notarizations = observer.is_some();
+        if object_visible {
+            redraw |= update_witness_view(sessions, active, observer_tip);
+        }
         let witness_path = cross_history
             .last()
             .and_then(|&(origin, destination, depth)| {
@@ -6468,6 +6556,7 @@ fn run_loop(
                 request_current_activity_identity_names(state, config, &tx);
             }
             chart_ui::drive(state, config, &tx, &mut chart_task);
+            waterfall::drive(state, config, &tx);
             redraw |= height_dates.drive(
                 theme,
                 config,
@@ -6524,7 +6613,11 @@ fn run_loop(
                 }
                 request_dashboard_page_if_needed(state, config, &tx);
                 request_mempool_transaction_hydration(state, config, &tx, body.height);
-                request_currency_definitions(state, config, &tx);
+                // Waterfall uses locally known currency metadata. A busy block
+                // must not trigger one metadata lookup per currency.
+                if !matches!(state.screen, Screen::Waterfall(_)) {
+                    request_currency_definitions(state, config, &tx);
+                }
                 if let Some(report) = defi.as_ref().and_then(|panel| panel.report.as_ref()) {
                     let ids = report
                         .entries
@@ -6557,8 +6650,15 @@ fn run_loop(
             }
         }
 
-        if !bookmarks.open {
-            redraw |= notarization_ui::drive(state, config, &registry.configs, &tx, body.height);
+        if show_notarizations {
+            redraw |= notarization_ui::drive(
+                state,
+                config,
+                &registry.configs,
+                &tx,
+                body.height,
+                observer_tip,
+            );
         }
         if sources_open {
             redraw |= source_activity.poll(&config.cache_path);
@@ -6575,7 +6675,11 @@ fn run_loop(
             && state.auxiliary.is_none()
             && (!state.dashboard.transactions_focused || body.width >= 72)
             && state.dashboard.loading_older_since.is_some();
-        let draw_interval = if dashboard_animating {
+        let waterfall_visible =
+            matches!(state.screen, Screen::Waterfall(_)) && state.auxiliary.is_none();
+        let draw_interval = if waterfall_visible {
+            Duration::from_millis(50)
+        } else if dashboard_animating {
             DASHBOARD_LOADING_FRAME
         } else {
             Duration::from_secs(1)
@@ -6595,6 +6699,9 @@ fn run_loop(
                     Rect::new(0, 0, size.width, size.height),
                     mouse_capture,
                 );
+            }
+            if let Screen::Waterfall(view) = &mut state.screen {
+                view.tick(Instant::now(), Rect::new(0, 0, size.width, size.height));
             }
             let mut dashboard_transactions = None;
             terminal.draw(|frame| {
@@ -6627,7 +6734,7 @@ fn run_loop(
                 } else {
                     dashboard_transactions = render(frame, config, theme, state, mouse_capture);
                 }
-                if active != current {
+                if active != current && !waterfall_visible {
                     let area = frame.area();
                     frame.render_widget(
                         Clear,
@@ -7286,7 +7393,7 @@ fn request_mempool_refresh_if_needed(
     tx: &UnboundedSender<AppEvent>,
 ) {
     let needs_membership = match &state.screen {
-        Screen::Mempool => true,
+        Screen::Mempool | Screen::Waterfall(_) => true,
         Screen::Transaction { txid, .. } => state.store.transaction(txid).is_none_or(|record| {
             record
                 .block_hash
@@ -7306,7 +7413,7 @@ fn request_mempool_refresh_if_needed(
         tx,
         full,
         MEMPOOL_REFRESH_SECONDS,
-        matches!(state.screen, Screen::Mempool),
+        matches!(state.screen, Screen::Mempool | Screen::Waterfall(_)),
     );
 }
 
@@ -7670,6 +7777,13 @@ fn submit_search(state: &mut AppState, config: &Config, event_tx: &UnboundedSend
         state.search.active = false;
         return;
     }
+    if crate::bookmarks::waterfall_query(&query) {
+        cancel_search(state);
+        state.search.active = false;
+        state.search.status = None;
+        push_screen(state, waterfall::screen());
+        return;
+    }
     if query.eq_ignore_ascii_case("currencies") || query == "currency:" {
         state.search.active = false;
         state.search.status = None;
@@ -7967,6 +8081,18 @@ fn handle_app_event(state: &mut AppState, app_event: AppEvent) {
 
 fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
     match app_event {
+        AppEvent::WaterfallBlock {
+            request,
+            control,
+            generation,
+            block,
+        } => {
+            waterfall::finish(
+                state,
+                request,
+                block.filter(|_| control.accepts(generation)),
+            );
+        }
         AppEvent::NotarizationChanged => {}
         AppEvent::MarketplaceSearch {
             funding,
@@ -8142,6 +8268,9 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
             apply_app_event(state, AppEvent::DashboardRefresh(snapshot));
         }
         AppEvent::DashboardRefresh(Ok(snapshot)) => {
+            if let Screen::Waterfall(view) = &mut state.screen {
+                view.observe(&snapshot);
+            }
             state.tip = snapshot.tip;
             if state.store.chain.height.is_some() {
                 state.tip.height = state.store.chain.height;
@@ -8260,6 +8389,9 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
                             .into_iter()
                             .filter(|(txid, _)| members.contains(txid.as_str())),
                     );
+                    if let Screen::Waterfall(view) = &mut state.screen {
+                        view.membership(&state.mempool.entries, &snapshot.entries);
+                    }
                     state.mempool.entries = snapshot.entries;
                     state.mempool.total_bytes = snapshot.total_bytes;
                     state.mempool.selected = selected_txid
@@ -9833,11 +9965,11 @@ fn request_identity_names(
     spawn_identity_name_loader(config.clone(), tx.clone(), requested);
 }
 
-fn update_witness_view(sessions: &mut [ChainSession], active: usize) -> bool {
+fn update_witness_view(sessions: &mut [ChainSession], active: usize, tip: Option<u64>) -> bool {
     let Screen::Witnesses(view) = &mut sessions[active].state.screen else {
         return false;
     };
-    let changed = view.poll();
+    let changed = view.poll() | view.refresh_at_tip(tip);
     let mut references = BTreeMap::<_, BTreeSet<_>>::new();
     for (system, identity) in view.signer_ids() {
         references
@@ -10050,6 +10182,7 @@ fn summary_page_size(state: &AppState, content_height: u16) -> usize {
         | Screen::Witnesses(_)
         | Screen::Currencies(_)
         | Screen::Currency(_)
+        | Screen::Waterfall(_)
         | Screen::Charts(_)
         | Screen::Estimate(_) => 1,
         Screen::Block { .. } => TRANSACTION_TILE_HEIGHT,
@@ -10069,6 +10202,7 @@ fn move_summary_page(state: &mut AppState, amount: usize, direction: isize) {
         | Screen::Witnesses(_)
         | Screen::Currencies(_)
         | Screen::Currency(_)
+        | Screen::Waterfall(_)
         | Screen::Charts(_)
         | Screen::Estimate(_) => 6,
         Screen::Block { .. } => 3,
@@ -10124,6 +10258,7 @@ fn select_summary_boundary(state: &mut AppState, end: bool) {
         | Screen::Notarizations(_)
         | Screen::Witnesses(_)
         | Screen::Currencies(_)
+        | Screen::Waterfall(_)
         | Screen::Charts(_)
         | Screen::Estimate(_) => {}
         Screen::Currency(view) => {
@@ -10521,10 +10656,19 @@ fn adjacent_identity_height(
     }
 }
 
-fn push_screen(state: &mut AppState, screen: Screen) {
-    let previous = state.screen.clone();
-    state.screen_stack.push(previous);
-    state.screen = screen;
+fn push_screen(state: &mut AppState, mut screen: Screen) {
+    if let Screen::Waterfall(view) = &mut screen {
+        view.baseline(&state.tip);
+        state.mempool.needs_refresh = true;
+    }
+    let previous = std::mem::replace(&mut state.screen, screen);
+    state
+        .screen_stack
+        .push(if matches!(previous, Screen::Waterfall(_)) {
+            waterfall::screen()
+        } else {
+            previous
+        });
 }
 
 fn set_navigation_root(state: &mut AppState, screen: Screen) {
@@ -10542,7 +10686,10 @@ fn replace_navigation_root(stack: &mut Vec<Screen>, current: &mut Screen, screen
 
 fn pop_screen(state: &mut AppState) {
     state.screen = state.screen_stack.pop().unwrap_or(Screen::Dashboard);
-    if matches!(state.screen, Screen::Mempool) {
+    if let Screen::Waterfall(view) = &mut state.screen {
+        view.baseline(&state.tip);
+    }
+    if matches!(state.screen, Screen::Mempool | Screen::Waterfall(_)) {
         state.mempool.retry_at = None;
         state.mempool.needs_refresh = true;
     }
@@ -10643,6 +10790,7 @@ fn toggle_view_mode(state: &mut AppState) {
         | Screen::Notarizations(_)
         | Screen::Bytes(_)
         | Screen::Address { .. }
+        | Screen::Waterfall(_)
         | Screen::Charts(_)
         | Screen::Estimate(_) => {}
     }
@@ -11840,6 +11988,23 @@ fn render(
     mouse_capture: bool,
 ) -> Option<Range<usize>> {
     let area = frame.area();
+    if state.auxiliary.is_none()
+        && let Screen::Waterfall(view) = &state.screen
+    {
+        view.render(frame, config, state);
+        if state.search.active || state.search.status.is_some() {
+            render_search_bar(
+                frame,
+                theme,
+                state,
+                Rect {
+                    height: area.height.min(1),
+                    ..area
+                },
+            );
+        }
+        return None;
+    }
     let now = current_unix_timestamp();
     let layout = main_layout(state, theme, area, mouse_capture);
 
@@ -11879,6 +12044,7 @@ fn render(
                     frame, config, theme, state, now, layout[3],
                 ));
             }
+            Screen::Waterfall(_) => unreachable!("fullscreen view"),
             Screen::Mempool => render_mempool(frame, config, theme, state, now, layout[3]),
             Screen::Marketplace => render_marketplace(frame, theme, state, layout[3]),
             Screen::Charts(view) => chart_ui::render(frame, theme, view, layout[3], |address| {
@@ -12348,7 +12514,7 @@ fn help_lines(theme: &Theme, state: &AppState, cache_path: &std::path::Path) -> 
             "Sources and links",
             &[
                 "F1 or ? opens Help. F5 refreshes the current view wherever manual refresh is available.",
-                "F2 sources: choose current chain, enable endpoints, monitor daemons, save states, z ZMQ setup | F3 relationships | F4 witnesses | F7 inclusions/branches | F8 DeFi trail | F9 charts | F10 estimate",
+                "F2 sources: choose current chain, enable endpoints, monitor daemons, save states, z ZMQ setup | F3 relationships | F4 witnesses (transaction or notarization) | F7 inclusions/branches | F8 DeFi trail | F9 charts | F10 estimate",
             ],
         ),
         (
@@ -13233,13 +13399,13 @@ fn render_search_bar(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, are
     let icon = theme.glyph("🔎", "/");
     let icon = Span::styled(format!(" {icon} "), Style::default().fg(theme.link));
     let content = if state.search.active {
-        let width = usize::from(area.width).saturating_sub(icon.width() + 1);
-        let (before, after) =
-            input::visible_edit_text(&state.search.query, state.search.cursor, width);
+        let width = usize::from(area.width).saturating_sub(icon.width());
+        let (before, current, after) =
+            input::search_cursor(&state.search.query, state.search.cursor, width);
         Line::from(vec![
             icon,
             Span::raw(before),
-            Span::styled(" ", theme.selection_cursor()),
+            Span::styled(current, theme.selection_cursor()),
             Span::raw(after),
         ])
     } else if let Some(status) = &state.search.status {
@@ -13474,7 +13640,11 @@ fn control_help(screen: &Screen) -> &'static str {
         }
         Screen::Witnesses(view) => view.controls(),
         Screen::Notarizations(view) => {
-            if view.has_perspectives() {
+            if view.has_witness_target() && view.has_perspectives() {
+                "j/k select | Tab perspective | Enter transaction | F4 witnesses | [/] proof root | b block | F5/r refresh | Esc back"
+            } else if view.has_witness_target() {
+                "j/k select | Enter transaction | F4 witnesses | [/] proof root | b block | F5/r refresh | Esc back"
+            } else if view.has_perspectives() {
                 "j/k select | Tab perspective | Enter transaction | [/] proof root | b block | F5/r refresh | Esc back"
             } else {
                 "j/k select | Enter transaction | [/] proof root | b block | F5/r refresh | Esc back"
@@ -13482,6 +13652,9 @@ fn control_help(screen: &Screen) -> &'static str {
         }
         Screen::Currencies(_) => {
             "j/k selects currency, Enter opens, f text filter, Shift-F flags/status, F5/r refreshes, Esc back"
+        }
+        Screen::Waterfall(_) => {
+            "Space pause | n labels | d diagnostics | ? legend | B +bookmark | Esc back"
         }
         Screen::Charts(view) if view.miner_reference => {
             "j/k scroll | Enter opens address | Home/End | p/Esc back to payouts"
@@ -13584,6 +13757,7 @@ fn screen_label(screen: &Screen, state: &AppState, theme: &Theme) -> String {
         Screen::Dashboard => theme.glyph("🖥", "▣").to_string(),
         Screen::Mempool => "Mempool".to_string(),
         Screen::Marketplace => "Marketplace".to_string(),
+        Screen::Waterfall(_) => "Waterfall".into(),
         Screen::Charts(_) => "Charts".to_string(),
         Screen::Estimate(_) => "Future estimate".to_string(),
         Screen::Bytes(_) => "Bytes".into(),
@@ -15115,6 +15289,13 @@ fn transaction_tags(tx: &TransactionSummary, store: &ObjectStore) -> Vec<Transac
         )
     });
     if let Some(raw) = &tx.raw {
+        if store
+            .oracle
+            .as_ref()
+            .is_some_and(|oracle| oracle.transaction(raw))
+        {
+            tags.push(TransactionTag::OracleUpdate);
+        }
         if !consumed_token_burns(raw, store).is_empty() {
             tags.push(TransactionTag::ConsumptionBurn);
         }
@@ -15685,6 +15866,13 @@ fn transaction_flows(raw: &Value, store: &ObjectStore) -> Vec<TransactionFlow> {
             }
 
             let mut annotations = Vec::new();
+            if store
+                .oracle
+                .as_ref()
+                .is_some_and(|oracle| oracle.identity(&script["identityprimary"]))
+            {
+                annotations.push(TransactionTag::OracleUpdate.label().to_owned());
+            }
             market.output_evidence(index, &mut references, &mut annotations);
             annotations.extend(
                 registration
@@ -17967,6 +18155,17 @@ fn identity_header_lines(
             width,
         ),
     ];
+    if state
+        .store
+        .oracle
+        .as_ref()
+        .is_some_and(|oracle| oracle.identity(identity))
+    {
+        lines[0].spans.push(Span::styled(
+            format!("  {} ", TransactionTag::OracleUpdate.label()),
+            theme.status_badge(),
+        ));
+    }
     if identity_has_currency(version) {
         lines.push(Line::from(vec![
             Span::styled(" Currency defined ", theme.status_badge()),
@@ -21185,6 +21384,7 @@ mod tests {
                 user: None,
                 password: None,
                 config_file: None,
+                notification_oracle: None,
                 observations: None,
                 control: Default::default(),
                 api_pool: Default::default(),
@@ -21811,6 +22011,7 @@ mod tests {
                 user: None,
                 password: None,
                 config_file: None,
+                notification_oracle: None,
                 observations: None,
                 control: Default::default(),
                 api_pool: Default::default(),
@@ -22301,7 +22502,7 @@ mod tests {
         let idle_background = idle[(3, 0)].bg;
 
         begin_search(&mut state);
-        state.search.query = "42".into();
+        paste_into_active_input(&mut state, "42");
         render(&mut terminal, &state);
         let active = terminal.backend().buffer();
         assert_eq!(active[(3, 0)].symbol(), "4");
@@ -22309,6 +22510,18 @@ mod tests {
         assert_ne!(active[(3, 0)].bg, idle_background);
         assert_eq!(active[(5, 0)].bg, theme.accent);
         assert_eq!(active[(6, 0)].symbol(), " ");
+
+        for (cursor, highlighted) in [(1, 4), (0, 3), (2, 5)] {
+            state.search.cursor = cursor;
+            render(&mut terminal, &state);
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(3, 0)].symbol(), "4");
+            assert_eq!(buffer[(4, 0)].symbol(), "2");
+            assert_eq!(buffer[(5, 0)].symbol(), " ");
+            for x in 3..=5 {
+                assert_eq!(buffer[(x, 0)].bg == theme.accent, x == highlighted);
+            }
+        }
 
         state.search.active = false;
         state.search.status = Some(SearchStatus {
@@ -22413,7 +22626,18 @@ mod tests {
             };
             assert_eq!(line(divider), "─".repeat(usize::from(area.width)));
             assert!(line(divider + 1).starts_with("controls j/k"));
-            assert!(line(divider + 2).contains("F6 bookmarks"));
+            let global = (divider + 2..area.bottom())
+                .map(line)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                global
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("F6 bookmarks"),
+                "{global}"
+            );
             if scroll == usize::MAX {
                 assert!(line(divider - 1).contains("clear the local SQLite cache"));
             }
@@ -22964,6 +23188,46 @@ mod tests {
     }
 
     #[test]
+    fn oracle_update_surfaces_on_identity_output_transaction_and_block() {
+        let system = crate::world::system_id("VRSC", crate::world::Network::Mainnet)
+            .unwrap()
+            .to_string();
+        let mut version = test_identity_version(&system, "VRSC@", 1);
+        let remove = crate::world::base58_check(
+            102,
+            &crate::domain::decode_hex("16ed9d732d8886b1972dc8beb72df8e486b993d3").unwrap(),
+        );
+        version.raw_json["identity"]["identityaddress"] = json!(system);
+        version.raw_json["identity"]["contentmultimap"] =
+            json!({(&remove):[{(&remove):{"version":1,"action":4}}]});
+        let mut state = regression_state();
+        state.store.oracle = oracle::Oracle::new(&system, None);
+        let theme = Theme::desert(crate::cli::EmojiMode::Off);
+        assert!(
+            identity_header_lines(&regression_config(), &theme, &state, &version, None, 120).0[0]
+                .to_string()
+                .contains("Oracle Update")
+        );
+        let mut block = test_block(1, "block", "update");
+        let raw =
+            json!({"vout":[{"scriptPubKey":{"identityprimary":version.raw_json["identity"]}}]});
+        assert!(
+            transaction_flows(&raw, &state.store)[0]
+                .annotations
+                .iter()
+                .any(|s| s == "Oracle Update")
+        );
+        block.summary.tx[0].raw = Some(raw);
+        let tags = display_transaction_tags(&block.summary.tx[0], &state.store);
+        assert_eq!(tags, ["Identity Update", "Oracle Update"]);
+        assert!(
+            block_tag_spans(&theme, &block, &state.store)
+                .iter()
+                .any(|span| span.content.contains("Oracle Update"))
+        );
+    }
+
+    #[test]
     fn block_tags_aggregate_interesting_transaction_tags_only() {
         let mut block = test_block(1, "block", "coinbase-import");
         block.summary.tx[0].raw = Some(json!({
@@ -23501,6 +23765,7 @@ mod tests {
                 user: None,
                 password: None,
                 config_file: None,
+                notification_oracle: None,
                 observations: None,
                 control: Default::default(),
                 api_pool: Default::default(),

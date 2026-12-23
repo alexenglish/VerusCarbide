@@ -7,6 +7,7 @@
 Function keys open workspaces and investigation tools. F5 refreshes the current view wherever manual refresh is available. Plain letters act on the current view. Shift commonly selects a related action, reverses traversal, or toggles a display setting. The footer shows the bindings for the visible interface.
 
 - `F2` opens Sources. Use `e` to enable or disable the selected daemon or API, `m` to toggle daemon monitoring, `s` to save states, and `Enter` to choose the current chain. Press `z` on a local daemon to open ZMQ Setup. Recent activity follows the selected source. Press `a` for history, `f` to switch between selected and all sources, and `Enter` for the event timestamp and details.
+- `F4` in the notarization browser opens Witnesses for the selected output on the displayed observing source.
 - `F4` in a transaction opens Witnesses. Enter, Right, or `l` starts the investigation or opens the focused signer or evidence output. Use `j/k` to select, `a` to switch sections, `[`/`]` to focus and select evidence, Tab for JSON, and `r` to refresh. Back restores the prior selection.
 - `F3` in a transaction: select an explicit notarization, evidence, finalization, or import/export reference and follow it to its owning system and output; reverse references include related transactions retained in the persistent cache
 - `F5` on Dashboard: request an explicit refresh (including a consented API snapshot when the daemon is unavailable)
@@ -186,14 +187,14 @@ mining excludes staked blocks and staking excludes mined blocks. The selected
 point shows the contributing sample count. A full, contiguous 100-height window
 is required; missing applicable values leave a gap rather than inventing zeros.
 
-`4 PoW Ratio` uses header timestamps on the horizontal axis and two block levels:
-mined at one-third height, staked at two-thirds height. Each known block contributes a blue dot.
-Green and orange lines show the staked share of trailing 100- and 1,000-block
-windows, with 50/50 fixed at the vertical center. Selected-block details show
-mined/staked counts in both windows, including the selected block. Partial or
-unknown history is labeled and does not produce a complete-window trend. Lines
-break at gaps and non-increasing timestamps. Endpoint dates use the configured
-UTC/local display, as do the intermediate time labels.
+`4 PoW Ratio` plots time horizontally. Each known block contributes a blue dot
+in the lower Mined lane or upper Staked lane. Green and orange lines show the
+staked share of trailing 100- and 1,000-block windows. The scale fits both
+visible trends symmetrically around 50/50, with a minimum range of 45–55%.
+Selected-block details give the mined and staked counts in both windows,
+including the selected block. Partial or unknown history leaves gaps, and trend
+lines break at non-increasing timestamps. Time labels follow the configured
+UTC/local display.
 
 `5 Fee pool` plots coinbase balance checkpoints with time horizontally and whole
 currency units vertically. Native currency is blue; PBaaS charts also show the
@@ -323,7 +324,18 @@ See [STORAGE.md](../STORAGE.md) for ownership, reconciliation, retention, and re
 
 ## Witness investigation
 
-F4 follows evidence input/output references, prior finalizations, and matching
+In the notarization browser, F4 starts immediately. For a pending row, Carbide
+requests `getnotarizationdata` with evidence from the same source and matches
+the transaction ID and output number. The signed target may be on another
+chain. The response can identify a signer without supplying an evidence
+transaction to open. Press `r` for fresh evidence. If the row has since
+confirmed or disappeared, return to the browser and refresh its list.
+
+Confirming and rejecting totals count each identity once per signing system
+in each direction, even when several signing heights are shown. Missing
+evidence does not prove nobody signed.
+
+For confirmed rows and transactions, F4 follows evidence input/output references, prior finalizations, and matching
 finalizations in known spending transactions. It groups decoded signatures by
 identity, signing height, confirming/rejecting statement, signing system and
 signed target. Each group retains its distinct key signatures and source
@@ -338,7 +350,7 @@ Multipart evidence is assembled in output or evidence-input order and passed to
 the daemon's `decodescript` operation for decoding. No transaction is submitted.
 Incomplete fragments, unavailable history and traversal limits are reported.
 Limits are 64 transactions, 256 visited outputs, 32 levels, 128 lookup/decoding operations
-and 2 MiB per multipart set. The initial walk can reuse cached responses;
+and 2 MiB per multipart set. The initial walk from a transaction can reuse cached responses;
 `r` explicitly refreshes reachable transaction observations. API requests follow
 the existing consent rules. Removing Witnesses from the navigation stack cancels its task.
 
@@ -364,6 +376,7 @@ cannot be decoded, the viewer shows the script bytes after `OP_RETURN`.
 
 ## Notarization browser
 
+For gateways and other chains (including the parent seen from a PBaaS chain),
 Currency Overview shows the daemon's current last-confirmed notarization, its
 transaction link and local inclusion height and time, plus the number of
 distinct unconfirmed notarizations in the returned view. Press `n` to browse
@@ -371,12 +384,19 @@ the rows. `Tab` switches between the two perspectives for a known PBaaS pair.
 For example, the VRSC view asks the VRSC daemon about vDEX, and the vDEX view
 asks the vDEX daemon about VRSC.
 
+When Carbide sees a new block on the observing chain, it refreshes the visible
+currency summary, notarization list, linked transaction status, or pending
+witness report. Only the pending witness report requests signature evidence.
+Hidden views catch up when reopened. Press `r` in the browser or witness view
+to refresh manually if there is no live tip information.
+
 Each row shows the committed heights by system. Foreign proof-root checks use
 the exact block hash on an enabled source for the owning chain. The browser
 distinguishes active blocks, known off-chain blocks, and explicit misses. It
 also explains whether a check was blocked by source configuration, a failed
 lookup, or a missing hash. An off-chain block or an explicit miss can indicate
 a fork. The browser shows when the checked source is behind the committed height.
+Press `F4` to inspect witnesses for the selected row.
 `Enter` opens the notarization transaction, `[` and `]` select a foreign proof
 root, `b` opens the resolved block, `r` refreshes the current perspective and
 `Esc` returns to the currency.

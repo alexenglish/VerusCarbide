@@ -1,6 +1,8 @@
 //! Normalize navigation events once, before dispatch to any screen or overlay.
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
+use unicode_segmentation::UnicodeSegmentation;
+
 pub(super) const NAVIGATION_BATCH_STEPS: usize = 4;
 pub(super) const NAVIGATION_SCAN_LIMIT: usize = 128;
 
@@ -59,10 +61,97 @@ pub(super) fn paste_height(input: &mut String, text: &str) {
     }
 }
 
+pub(super) fn edit_text(text: &mut String, cursor: &mut usize, key: KeyCode) {
+    let previous = text[..*cursor]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(index, _)| index);
+    let next = *cursor + text[*cursor..].graphemes(true).next().map_or(0, str::len);
+    match key {
+        KeyCode::Left => *cursor = previous,
+        KeyCode::Right => *cursor = next,
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = text.len(),
+        KeyCode::Backspace => {
+            text.drain(previous..*cursor);
+            *cursor = previous;
+        }
+        KeyCode::Delete => {
+            text.drain(*cursor..next);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn visible_edit_text(value: &str, cursor: usize, width: usize) -> (&str, &str) {
+    use ratatui::text::Span;
+    let (before, after) = value.split_at(cursor);
+    let before_width = Span::raw(before).width();
+    let after_width = Span::raw(after).width();
+    if before_width + after_width <= width {
+        return (before, after);
+    }
+
+    fn fit_chars<'a>(chars: impl Iterator<Item = &'a str>, room: &mut usize) -> usize {
+        let mut bytes = 0;
+        for ch in chars {
+            let columns = Span::raw(ch).width();
+            let Some(left) = room.checked_sub(columns) else {
+                break;
+            };
+            *room = left;
+            bytes += ch.len();
+        }
+        bytes
+    }
+
+    let cursor_width = after
+        .graphemes(true)
+        .next()
+        .map_or(0, |g| Span::raw(g).width());
+    let after_room = after_width.min((width / 2).max(cursor_width)).min(width);
+    let mut before_room = width - after_room;
+    let prefix_bytes = fit_chars(before.graphemes(true).rev(), &mut before_room);
+    let mut remaining = before_room + after_room;
+    let suffix_bytes = fit_chars(after.graphemes(true), &mut remaining);
+    (
+        &before[before.len() - prefix_bytes..],
+        &after[..suffix_bytes],
+    )
+}
+
+/// Highlight the grapheme at the insertion point. Only an end cursor needs
+/// its own cell, so moving within the text never inserts a visible gap.
+pub(super) fn search_cursor(value: &str, cursor: usize, width: usize) -> (&str, &str, &str) {
+    let room = width.saturating_sub(usize::from(cursor == value.len()));
+    let (before, after) = visible_edit_text(value, cursor, room);
+    match after.graphemes(true).next() {
+        Some(current) => (before, current, &after[current.len()..]),
+        None => (before, " ", ""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    #[test]
+    fn search_cursor_keeps_whole_graphemes_visible_during_edits() {
+        let mut query = String::from("12e\u{301}🐇45");
+        let mut cursor = 2;
+        assert_eq!(search_cursor(&query, cursor, 7), ("12", "e\u{301}", "🐇45"));
+        edit_text(&mut query, &mut cursor, KeyCode::Right);
+        assert_eq!(search_cursor(&query, cursor, 2), ("", "🐇", ""));
+        edit_text(&mut query, &mut cursor, KeyCode::Backspace);
+        assert_eq!(query, "12🐇45");
+        edit_text(&mut query, &mut cursor, KeyCode::Delete);
+        assert_eq!(query, "1245");
+        edit_text(&mut query, &mut cursor, KeyCode::End);
+        assert_eq!(search_cursor(&query, cursor, 3), ("45", " ", ""));
+        edit_text(&mut query, &mut cursor, KeyCode::Home);
+        assert_eq!(search_cursor(&query, cursor, 3), ("", "1", "24"));
+    }
+
     #[test]
     fn selection_mode_releases_button_motion_and_sgr_mouse_reporting() {
         let mut bytes = Vec::new();
@@ -126,59 +215,4 @@ mod tests {
         key.kind = KeyEventKind::Release;
         assert!(navigation_key(Event::Key(key)).is_none());
     }
-}
-
-pub(super) fn edit_text(text: &mut String, cursor: &mut usize, key: KeyCode) {
-    let previous = text[..*cursor]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(index, _)| index);
-    let next = *cursor + text[*cursor..].chars().next().map_or(0, char::len_utf8);
-    match key {
-        KeyCode::Left => *cursor = previous,
-        KeyCode::Right => *cursor = next,
-        KeyCode::Home => *cursor = 0,
-        KeyCode::End => *cursor = text.len(),
-        KeyCode::Backspace => {
-            text.drain(previous..*cursor);
-            *cursor = previous;
-        }
-        KeyCode::Delete => {
-            text.drain(*cursor..next);
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn visible_edit_text(value: &str, cursor: usize, width: usize) -> (&str, &str) {
-    use ratatui::text::Span;
-    let (before, after) = value.split_at(cursor);
-    let before_width = Span::raw(before).width();
-    let after_width = Span::raw(after).width();
-    if before_width + after_width <= width {
-        return (before, after);
-    }
-
-    fn fit_chars(chars: impl Iterator<Item = char>, room: &mut usize) -> usize {
-        let mut bytes = 0;
-        for ch in chars {
-            let columns = Span::raw(ch.encode_utf8(&mut [0; 4]) as &str).width();
-            let Some(left) = room.checked_sub(columns) else {
-                break;
-            };
-            *room = left;
-            bytes += ch.len_utf8();
-        }
-        bytes
-    }
-
-    let after_room = after_width.min(width / 2);
-    let mut before_room = width - after_room;
-    let prefix_bytes = fit_chars(before.chars().rev(), &mut before_room);
-    let mut remaining = before_room + after_room;
-    let suffix_bytes = fit_chars(after.chars(), &mut remaining);
-    (
-        &before[before.len() - prefix_bytes..],
-        &after[..suffix_bytes],
-    )
 }

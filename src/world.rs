@@ -107,7 +107,7 @@ pub fn chain_directory(chain: &str, network: Network) -> Result<String> {
     Ok(bytes.iter().rev().map(|b| format!("{b:02x}")).collect())
 }
 
-fn name_hash(name: &str, network: Network) -> Result<[u8; 20]> {
+pub(crate) fn name_hash(name: &str, network: Network) -> Result<[u8; 20]> {
     use sha2::{Digest, Sha256};
     let name = name.trim_end_matches('@').to_lowercase();
     ensure!(!name.contains('@'), "chain name must use a terminal @ only");
@@ -142,7 +142,7 @@ fn double_sha(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(Sha256::digest(bytes)).into()
 }
 const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-fn decode_identity(text: &str) -> Result<[u8; 20]> {
+pub(crate) fn decode_identity(text: &str) -> Result<[u8; 20]> {
     let mut bytes = vec![0_u8];
     for character in text.bytes() {
         let mut carry = BASE58

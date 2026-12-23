@@ -44,12 +44,21 @@ impl SourceRevision {
 }
 
 #[derive(Debug, Clone)]
+struct Browser {
+    config: Config,
+    source: String,
+    subject: String,
+    confirmed: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct View {
     pub mode: ViewMode,
     pub json: JsonState,
     pub document: Arc<Value>,
     txid: Txid,
     system: SystemId,
+    browser: Option<Arc<Browser>>,
     roots: Vec<(u32, String)>,
     selected_root: usize,
     signer: usize,
@@ -58,6 +67,7 @@ pub(super) struct View {
     scroll: u16,
     pub names: HashMap<(SystemId, String), String>,
     task: Option<Arc<Task>>,
+    requested_tip: Option<u64>,
     revisions: Vec<SourceRevision>,
     report: Option<Arc<Report>>,
     message: Option<&'static str>,
@@ -82,6 +92,7 @@ impl View {
             document: Arc::new(Value::Null),
             txid,
             system,
+            browser: None,
             roots,
             selected_root,
             signer: 0,
@@ -90,12 +101,40 @@ impl View {
             scroll: 0,
             names: HashMap::new(),
             task: None,
+            requested_tip: None,
             revisions: Vec::new(),
             report: None,
             message: None,
             navigation_message: None,
         };
         view.rebuild_document();
+        view
+    }
+
+    pub fn from_browser(
+        root: OutpointRef,
+        config: Config,
+        source: String,
+        subject: String,
+        confirmed: bool,
+    ) -> Self {
+        let mut view = Self::new(root.system_id, root.txid, &Value::Null, None);
+        view.roots.push((
+            root.vout,
+            if confirmed {
+                "Confirmed notarization"
+            } else {
+                "Pending notarization"
+            }
+            .into(),
+        ));
+        view.browser = Some(Arc::new(Browser {
+            config,
+            source,
+            subject,
+            confirmed,
+        }));
+        view.start_browser(false);
         view
     }
 
@@ -114,20 +153,54 @@ impl View {
     fn rebuild_document(&mut self) {
         let (status, message) = if self.task.is_some() {
             ("loading", None)
-        } else if self.report.is_some() {
-            ("complete", None)
+        } else if let Some(report) = &self.report {
+            (
+                report.status.unwrap_or(if report.issues.is_empty() {
+                    "complete"
+                } else {
+                    "partial"
+                }),
+                None,
+            )
         } else if let Some(message) = self.message {
             ("unavailable", Some(message))
         } else {
             ("ready", None)
         };
+        let counts = self.report.as_ref().map(|report| {
+            let (confirming, rejecting) = report.counts();
+            json!({"confirming": confirming, "rejecting": rejecting})
+        });
         self.document = Arc::new(json!({
             "root": self.root(),
+            "subject": self.browser.as_ref().map(|b| &b.subject),
+            "counts": counts,
             "status": status,
             "message": message,
             "report": self.report.as_deref(),
         }));
         self.json = JsonState::new();
+    }
+
+    pub fn pending_observer(&self) -> Option<&str> {
+        self.browser
+            .as_ref()
+            .filter(|b| !b.confirmed)
+            .map(|_| self.system.as_ref())
+    }
+
+    pub fn refresh_at_tip(&mut self, tip: Option<u64>) -> bool {
+        let Some(tip) = tip else { return false };
+        if self.pending_observer().is_none() || self.revisions.is_empty() {
+            return false;
+        }
+        let previous = *self.requested_tip.get_or_insert(tip);
+        if previous == tip || self.task.is_some() {
+            return false;
+        }
+        self.requested_tip = Some(tip);
+        self.start_browser(true);
+        true
     }
 
     pub fn poll(&mut self) -> bool {
@@ -146,14 +219,34 @@ impl View {
         let Some(task) = &self.task else { return false };
         let result = task.response.lock().unwrap().try_recv();
         match result {
-            Ok(report) => self.report = Some(Arc::new(report)),
+            Ok(report) => {
+                if let Some(previous) = self.selected_signer() {
+                    self.signer = report
+                        .signatures
+                        .iter()
+                        .position(|s| {
+                            s.identity == previous.identity
+                                && s.system == previous.system
+                                && s.confirmed == previous.confirmed
+                                && s.target == previous.target
+                                && s.height == previous.height
+                        })
+                        .unwrap_or(0);
+                }
+                self.report = Some(Arc::new(report));
+            }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.report = None;
                 self.message = Some("Investigation stopped before producing a report.");
             }
         }
         self.task = None;
+        let previous_json = self.json.clone();
         self.rebuild_document();
+        if self.pending_observer().is_some() {
+            self.json = previous_json;
+        }
         true
     }
 
@@ -196,8 +289,17 @@ impl View {
     }
 
     pub fn controls(&self) -> &'static str {
-        if self.task.is_some() {
+        if self.task.is_some() && self.report.is_none() {
             "Tab JSON | Esc back"
+        } else if self
+            .report
+            .as_ref()
+            .is_some_and(|r| r.signatures.is_empty())
+            || (self.browser.is_some() && self.report.is_none())
+        {
+            "PgUp/PgDn scroll | Tab JSON | F5/r refresh | Esc back"
+        } else if self.selected_signer().is_some_and(|s| s.origins.is_empty()) {
+            "j/k select | Enter/Right/l identity | PgUp/PgDn scroll | Tab JSON | F5/r refresh | Esc back"
         } else if self.report.is_some() {
             "j/k select | a signers/evidence | [/] evidence | Enter/Right/l open | PgUp/PgDn scroll | Tab JSON | F5/r refresh | Esc back"
         } else {
@@ -206,6 +308,11 @@ impl View {
     }
 
     fn start(&mut self, config: &Config, store: &ObjectStore, refresh: bool) {
+        if self.browser.is_some() {
+            self.requested_tip = None;
+            self.start_browser(false);
+            return;
+        }
         let Some(root) = self.root() else { return };
         let Some(transaction) = store.transaction(&self.txid) else {
             return;
@@ -227,15 +334,59 @@ impl View {
             )
             .map(SourceRevision::new)
             .collect();
+        self.run(
+            false,
+            witnesses::investigate(config.clone(), root, Some(seed), source, refresh),
+        );
+    }
+
+    fn start_browser(&mut self, automatic: bool) {
+        let Some(root) = self.root() else {
+            return;
+        };
+        let Some(browser) = self.browser.clone() else {
+            return;
+        };
+        let config = &browser.config;
+        let control = if config.daemon_cache_key() == browser.source {
+            Some(&config.daemon.control)
+        } else {
+            config
+                .daemon
+                .api_pool
+                .endpoints
+                .iter()
+                .find(|e| crate::rpc::source_id("public-api", &e.url) == browser.source)
+                .map(|e| &e.control)
+        };
+        self.revisions = control.map(SourceRevision::new).into_iter().collect();
+        self.run(automatic, async move {
+            let config = browser.config.clone();
+            let source = browser.source.clone();
+            if browser.confirmed {
+                witnesses::investigate(config, root, None, source, true).await
+            } else {
+                witnesses::lookup(config, source, browser.subject.clone(), root).await
+            }
+        });
+    }
+
+    fn run(
+        &mut self,
+        automatic: bool,
+        investigation: impl std::future::Future<Output = Report> + Send + 'static,
+    ) {
         let (send, response) = tokio::sync::oneshot::channel();
-        let config = config.clone();
         let task = tokio::spawn(async move {
-            let _ = send.send(witnesses::investigate(config, root, seed, source, refresh).await);
+            let _ = send.send(investigation.await);
         });
         self.task = Some(Arc::new(Task {
             abort: task.abort_handle(),
             response: Mutex::new(response),
         }));
+        if automatic && self.report.is_some() {
+            return;
+        }
         self.report = None;
         self.message = None;
         self.navigation_message = None;
@@ -350,7 +501,7 @@ impl View {
                 } else {
                     let content = detail_header_content(area);
                     let max = wrapped_max_scroll(
-                        &self.lines(theme, raw_names),
+                        &self.lines(theme, raw_names, detail_header_content(area).width),
                         content.width,
                         content.height,
                     );
@@ -369,13 +520,13 @@ impl View {
 
     pub fn follow_selection(&mut self, theme: &Theme, raw_names: bool, area: Rect) {
         self.scroll = scroll_view::follow_selection(
-            &self.lines(theme, raw_names),
+            &self.lines(theme, raw_names, detail_header_content(area).width),
             detail_header_content(area),
             self.scroll,
         );
     }
 
-    fn lines(&self, theme: &Theme, raw_names: bool) -> Vec<Line<'static>> {
+    fn lines(&self, theme: &Theme, raw_names: bool, width: u16) -> Vec<Line<'static>> {
         let mut lines = vec![
             Line::styled("Witness investigation — F4", theme.focused()),
             identity_property_line(theme, "Transaction", self.txid.clone()),
@@ -416,64 +567,117 @@ impl View {
             }
             return lines;
         };
-        lines.push(Line::styled(
-            format!(
-                "{} signature groups · {} transactions · {} outputs · {} multipart sets decoded",
-                report.signatures.len(),
-                report.transactions,
-                report.outputs,
-                report.multipart_sets,
-            ),
-            theme.muted(),
-        ));
-        if report.signatures.is_empty() {
-            lines.push(Line::from(
-                "No witness signatures found in the evidence reached.",
-            ));
-        } else {
-            lines.push(Line::styled("Signers", theme.focused()));
+        if self.task.is_some() {
+            lines.push(Line::styled("Refreshing witness evidence…", theme.muted()));
         }
-        for (index, signer) in report.signatures.iter().enumerate() {
+        if let Some(source) = &report.source {
+            lines.push(identity_property_line(theme, "Source", source.clone()));
+        }
+        if self.browser.as_ref().is_none_or(|b| b.confirmed) {
+            lines.push(Line::styled(format!(
+                "{} signature groups · {} transactions · {} outputs · {} multipart sets decoded",
+                report.signatures.len(), report.transactions, report.outputs, report.multipart_sets,
+            ), theme.muted()));
+        }
+        if report.signatures.is_empty() {
+            if report.issues.is_empty() {
+                lines.push(Line::from("No witness signatures found in the evidence reached. Other signatures may exist."));
+            }
+        } else {
+            let (confirming, rejecting) = report.counts();
+            lines.push(Line::styled(format!("Confirming: {confirming} · Rejecting: {rejecting} · Distinct witnesses per direction"), theme.focused()));
+            if !report.issues.is_empty() {
+                lines.push(Line::styled(
+                    "Partial evidence · see details below",
+                    theme.warning(),
+                ));
+            }
+        }
+        // Identity names arrive asynchronously. Reserve the raw address width
+        // even after resolution, and measure names in terminal cells.
+        let mut identity_width = 0;
+        let mut system_width = 0;
+        let mut height_width = 0;
+        let rows = report
+            .signatures
+            .iter()
+            .map(|signer| {
+                let name = self
+                    .names
+                    .get(&(signer.system.clone(), signer.identity.clone()));
+                let address = signer.identity.as_str();
+                identity_width = identity_width.max(Span::raw(address).width());
+                if let Some(name) = name {
+                    identity_width = identity_width.max(Span::raw(name.as_str()).width());
+                }
+                let display = if raw_names {
+                    address
+                } else {
+                    name.map_or(address, String::as_str)
+                };
+                let identity = theme.value_as(
+                    "witness identity",
+                    display,
+                    address,
+                    Style::default().fg(theme.link),
+                );
+                let system = signer.system.as_ref();
+                system_width = system_width.max(system.len());
+                let height = signer
+                    .height
+                    .map_or_else(|| "unknown".into(), |h| h.to_string());
+                height_width = height_width.max(height.len());
+                (signer, identity, system, height)
+            })
+            .collect::<Vec<_>>();
+        let keys_width = rows
+            .iter()
+            .map(|(s, ..)| s.key_signatures.len().to_string().len())
+            .max()
+            .unwrap_or_default();
+        let system_column = |system: &str| Span::raw(format!("  ·  {system:<system_width$}  ·  "));
+        let details = |height: &str, keys: usize| {
+            Span::raw(format!(
+                "  Signing height {height:<height_width$}  ·  {keys:<keys_width$} distinct key signature(s)"
+            ))
+        };
+        let wide_width = 2
+            + identity_width
+            + system_column("").width()
+            + " Confirming ".len()
+            + details("", 0).width();
+        // Reserve the scrollbar gutter before deciding whether the row fits.
+        let compact = wide_width > usize::from(width.saturating_sub(2));
+        for (index, (signer, identity, system, height)) in rows.into_iter().enumerate() {
             let active = self.signer == index && self.focus == Focus::Signers;
-            let name = if raw_names {
-                None
+            let padding = " ".repeat(identity_width - identity.width());
+            let vote = if signer.confirmed {
+                Span::styled(" Confirming ", theme.status_badge())
             } else {
-                self.names
-                    .get(&(signer.system.clone(), signer.identity.clone()))
+                Span::styled(" Rejecting  ", theme.warning())
             };
-            lines.push(
-                Line::from(vec![
-                    theme.selection_marker(active),
-                    Span::raw(" "),
-                    theme.value_as(
-                        "witness identity",
-                        name.unwrap_or(&signer.identity).clone(),
-                        signer.identity.clone(),
-                        Style::default().fg(theme.link),
-                    ),
-                    Span::raw(format!("  ·  {}  ·  ", signer.system)),
-                    Span::styled(
-                        if signer.confirmed {
-                            " Confirming "
-                        } else {
-                            " Rejecting "
-                        },
-                        if signer.confirmed {
-                            theme.status_badge()
-                        } else {
-                            theme.warning()
-                        },
-                    ),
-                    Span::raw(format!(
-                        "  Signing height {}  ·  {} distinct key signature(s)",
-                        signer
-                            .height
-                            .map_or_else(|| "unknown".into(), |height| height.to_string()),
-                        signer.key_signatures.len()
-                    )),
-                ])
-                .style(theme.tile_body(active)),
-            );
+            let keys = signer.key_signatures.len();
+            let mut spans = vec![theme.selection_marker(active), Span::raw(" "), identity];
+            if compact {
+                spans.extend([
+                    Span::raw(format!("{padding}  ")),
+                    vote,
+                    Span::raw(format!("  {keys} key sig(s)")),
+                ]);
+                lines.push(Line::from(spans).style(theme.tile_body(active)));
+                lines.push(Line::styled(
+                    format!("  {system:<system_width$}  ·  Signing height {height}"),
+                    theme.tile_body(active),
+                ));
+            } else {
+                spans.extend([
+                    Span::raw(padding),
+                    system_column(system),
+                    vote,
+                    details(&height, keys),
+                ]);
+                lines.push(Line::from(spans).style(theme.tile_body(active)));
+            }
         }
         if let Some(signer) = self.selected_signer() {
             lines.push(Line::default());
@@ -514,7 +718,14 @@ impl View {
         }
         if !report.issues.is_empty() {
             lines.push(Line::default());
-            lines.push(Line::styled("Investigation incomplete", theme.warning()));
+            lines.push(Line::styled(
+                match report.status {
+                    Some("stale") => "Notarization list changed",
+                    Some("unavailable") => "Evidence unavailable",
+                    _ => "Investigation incomplete",
+                },
+                theme.warning(),
+            ));
             lines.extend(report.issues.iter().cloned().map(Line::from));
         }
         lines
@@ -524,7 +735,7 @@ impl View {
         scroll_view::paragraph(
             frame,
             theme,
-            Paragraph::new(self.lines(theme, raw_names))
+            Paragraph::new(self.lines(theme, raw_names, detail_header_content(area).width))
                 .style(theme.base())
                 .wrap(Wrap { trim: false }),
             detail_header_content(area),

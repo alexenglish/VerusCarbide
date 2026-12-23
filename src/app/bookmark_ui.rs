@@ -181,9 +181,7 @@ impl Workspace {
                 entries
                     .into_iter()
                     .map(|b| {
-                        let value = Cache::open(&path)
-                            .and_then(|cache| bookmarks::cached(&cache, &b))
-                            .map_err(|e| e.to_string());
+                        let value = lookup_snapshot(&path, &b).map_err(|e| e.to_string());
                         (b.key(), value)
                     })
                     .collect::<Vec<_>>()
@@ -214,7 +212,7 @@ impl Workspace {
             let mut attempted = 0;
             let mut fetched = 0;
             for b in entries {
-                let cached = Cache::open(&path).and_then(|cache| bookmarks::cached(&cache, &b));
+                let cached = lookup_snapshot(&path, &b);
                 match cached {
                     Ok(Some(snapshot)) => {
                         let _ = tx.send(Message::Cached(b.key(), Ok(Some(snapshot))));
@@ -312,7 +310,7 @@ impl Workspace {
         let path = self.cache_path.clone();
         self.message = "Loading bookmark… Esc cancels".into();
         self.lookup = Some(tokio::spawn(async move {
-            let cached = Cache::open(&path).and_then(|cache| bookmarks::cached(&cache, &b));
+            let cached = lookup_snapshot(&path, &b);
             match cached {
                 Ok(Some(snapshot)) => {
                     let _ = tx.send(Message::Open(generation, b, Ok(snapshot)));
@@ -707,6 +705,7 @@ impl Workspace {
                 Kind::Address => "Address",
                 Kind::Identity => "Identity",
                 Kind::Currency => "Currency",
+                Kind::Waterfall => "Waterfall",
                 Kind::Notarizations => "Notarizations",
             }
         } else {
@@ -743,6 +742,9 @@ impl Workspace {
             ),
         ]);
         let (status, color, tags) = match self.snapshots.get(&bookmark.key()) {
+            Some(Ok(Some(snapshot))) if snapshot.kind == Kind::Waterfall => {
+                ("Live view", theme.positive, Vec::new())
+            }
             Some(Ok(Some(snapshot))) => (
                 "Cached observation",
                 theme.positive,
@@ -925,6 +927,17 @@ fn render_dialog(
     );
 }
 
+fn lookup_snapshot(path: &std::path::Path, bookmark: &Bookmark) -> Result<Option<Snapshot>> {
+    if bookmark.kind == Kind::Waterfall {
+        return Ok(Some(Snapshot {
+            kind: Kind::Waterfall,
+            raw: Value::Null,
+            source: "Live view".into(),
+        }));
+    }
+    bookmarks::cached(&Cache::open(path)?, bookmark)
+}
+
 pub(super) fn supports_current(state: &AppState) -> bool {
     state.auxiliary.is_none()
         && matches!(
@@ -934,6 +947,7 @@ pub(super) fn supports_current(state: &AppState) -> bool {
                 | Screen::Address { .. }
                 | Screen::Identity { .. }
                 | Screen::Currency(_)
+                | Screen::Waterfall(_)
                 | Screen::Notarizations(_)
         )
 }
@@ -944,6 +958,7 @@ fn current_bookmark(config: &Config, state: &AppState) -> Result<Bookmark> {
         return Bookmark::new(observer, Kind::Notarizations, subject, String::new());
     }
     let (kind, target) = match &state.screen {
+        Screen::Waterfall(_) => (Kind::Waterfall, "🐇".into()),
         Screen::Block { target, .. } => (
             Kind::Block,
             state
@@ -1015,7 +1030,7 @@ fn snapshot_tags(snapshot: &Snapshot) -> Vec<String> {
         Kind::Address => vec!["Address".into()],
         Kind::Currency => vec!["Currency".into()],
         Kind::Notarizations => vec!["Notarizations".into()],
-        Kind::Auto => vec![],
+        Kind::Auto | Kind::Waterfall => vec![],
     }
 }
 
@@ -1027,6 +1042,7 @@ pub(super) fn install(
     snapshot: Snapshot,
 ) -> Result<()> {
     let screen = match snapshot.kind {
+        Kind::Waterfall => waterfall::screen(),
         Kind::Block => {
             let summary: BlockSummary = serde_json::from_value(snapshot.raw.clone())?;
             let target = BlockTarget::Hash(summary.hash.clone());
@@ -1136,4 +1152,32 @@ pub(super) fn install(
     state.search.active = false;
     push_screen(state, screen);
     Ok(())
+}
+
+#[cfg(test)]
+mod waterfall_tests {
+    use super::*;
+
+    #[test]
+    fn waterfall_bookmark_round_trip_needs_no_source_or_cache() {
+        let config = super::super::tests::regression_config();
+        let mut state = super::super::tests::regression_state();
+        state.screen = waterfall::screen();
+        assert!(supports_current(&state));
+        let b = current_bookmark(&config, &state).unwrap();
+        assert_eq!(b.kind, Kind::Waterfall);
+        assert_eq!(Some(&b.system_id), config.chain.system_id.get());
+        assert!(b.requests().is_empty());
+        let manual =
+            Bookmark::new(b.system_id.clone(), Kind::Auto, "🐰".into(), String::new()).unwrap();
+        assert_eq!(manual.key(), b.key());
+        let snapshot = lookup_snapshot(std::path::Path::new(""), &manual)
+            .unwrap()
+            .unwrap();
+        state.screen = Screen::Dashboard;
+        install(&mut state, &config, &[], &manual, snapshot).unwrap();
+        assert!(matches!(state.screen, Screen::Waterfall(_)));
+        pop_screen(&mut state);
+        assert!(matches!(state.screen, Screen::Dashboard));
+    }
 }

@@ -33,12 +33,130 @@ pub struct Signature {
 }
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Report {
+    #[serde(skip)]
+    pub status: Option<&'static str>,
+    pub source: Option<String>,
     pub signatures: Vec<Signature>,
     pub finalizations: Vec<String>,
     pub issues: Vec<String>,
     pub transactions: usize,
     pub outputs: usize,
     pub multipart_sets: usize,
+}
+
+impl Report {
+    pub fn counts(&self) -> (usize, usize) {
+        let count = |direction| {
+            self.signatures
+                .iter()
+                .filter(|s| s.confirmed == direction && !s.key_signatures.is_empty())
+                .map(|s| (&s.system, &s.identity))
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        (count(true), count(false))
+    }
+
+    pub fn unavailable(message: &str) -> Self {
+        Self {
+            status: Some("unavailable"),
+            issues: vec![message.into()],
+            ..Self::default()
+        }
+    }
+}
+
+// Aggregate evidence identifies a signed output, but supplies no carrier
+// transaction for the evidence itself. Never invent an evidence link.
+pub fn pending(value: &Value, root: &OutpointRef) -> Report {
+    let Some(rows) = value["notarizations"].as_array() else {
+        return Report::unavailable("No notarization list returned by the observing source.");
+    };
+    let Some(last) = value["lastconfirmed"]
+        .as_i64()
+        .filter(|i| *i >= -1 && *i < rows.len() as i64)
+    else {
+        return Report::unavailable("Invalid last-confirmed index.");
+    };
+    let mut report = Report::default();
+    let mut matched = false;
+    for (index, row) in rows.iter().enumerate() {
+        if !row["txid"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&root.txid))
+            || row["vout"].as_u64() != Some(u64::from(root.vout))
+        {
+            continue;
+        }
+        if index as i64 == last {
+            return Report {
+                status: Some("stale"),
+                issues: vec![
+                    "Now confirmed. Refresh the notarization browser and reopen F4.".into(),
+                ],
+                ..Report::default()
+            };
+        }
+        matched = true;
+        match row.get("evidence") {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    collect_signatures(&item["notaryevidence"]["evidence"], &[], &mut report, 0);
+                }
+            }
+            None if index == 0 => report
+                .issues
+                .push("The daemon may omit evidence for entry zero.".into()),
+            None => (),
+            _ => report.issues.push("Invalid evidence list.".into()),
+        }
+    }
+    report.status = Some(if !matched {
+        report.issues.push(
+            "Selected output is no longer in this snapshot. Refresh the notarization browser."
+                .into(),
+        );
+        "stale"
+    } else if !report.issues.is_empty() {
+        if report.signatures.is_empty() {
+            "unavailable"
+        } else {
+            "partial"
+        }
+    } else if report.signatures.is_empty() {
+        "empty"
+    } else {
+        "complete"
+    });
+    report.signatures.sort_by(|a, b| {
+        (!a.confirmed, &a.identity, a.height).cmp(&(!b.confirmed, &b.identity, b.height))
+    });
+    report.issues.sort();
+    report.issues.dedup();
+    report
+}
+
+pub async fn lookup(config: Config, source: String, subject: String, root: OutpointRef) -> Report {
+    let mut report = match RpcClient::for_config(&config) {
+        Ok(client) if config.chain.system_id.get() == Some(&root.system_id) => {
+            match client
+                .call_on(
+                    &source,
+                    "getnotarizationdata",
+                    &[json!(subject), json!(true)],
+                )
+                .await
+            {
+                Ok(value) => pending(&value, &root),
+                Err(_) => Report::unavailable(
+                    "The observing source could not return notarization evidence. Press r to retry.",
+                ),
+            }
+        }
+        _ => Report::unavailable("Observing source unavailable."),
+    };
+    report.source = Some(source_label(&config, &source));
+    report
 }
 
 pub fn roots(transaction: &Value) -> Vec<(u32, String)> {
@@ -63,6 +181,14 @@ pub fn roots(transaction: &Value) -> Vec<(u32, String)> {
 }
 
 fn reference(system: &SystemId, value: &Value, carrier: &OutpointRef) -> Option<OutpointRef> {
+    parse_reference(system, value, Some(carrier))
+}
+
+fn parse_reference(
+    system: &SystemId,
+    value: &Value,
+    carrier: Option<&OutpointRef>,
+) -> Option<OutpointRef> {
     let id = value["txid"].as_str()?;
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -74,12 +200,12 @@ fn reference(system: &SystemId, value: &Value, carrier: &OutpointRef) -> Option<
     let null = id.bytes().all(|b| b == b'0');
     Some(OutpointRef {
         system_id: if null {
-            carrier.system_id.clone()
+            carrier?.system_id.clone()
         } else {
             system.clone()
         },
         txid: if null {
-            carrier.txid.clone()
+            carrier?.txid.clone()
         } else {
             id.into()
         },
@@ -105,7 +231,8 @@ fn collect_signatures(value: &Value, origins: &[Origin], report: &mut Report, de
         if object["vdxftype"].as_str() == Some(SIGNATURE_TYPE) {
             let parsed = (|| -> Option<(SystemId, OutpointRef, bool)> {
                 let system = SystemId::try_from(body["systemid"].as_str()?.to_owned()).ok()?;
-                let target = reference(&system, &body["output"], &origins.first()?.output)?;
+                let target =
+                    parse_reference(&system, &body["output"], origins.first().map(|o| &o.output))?;
                 Some((system, target, body["confirmed"].as_bool()?))
             })();
             let Some((system, target, confirmed)) = parsed else {
@@ -120,6 +247,11 @@ fn collect_signatures(value: &Value, origins: &[Origin], report: &mut Report, de
                     .push("Signature object has no signer map".into());
                 continue;
             };
+            if signers.is_empty() {
+                report
+                    .issues
+                    .push("Signature object has an empty signer map".into());
+            }
             for (identity, signature) in signers {
                 let height = signature["blockheight"].as_u64();
                 let keys: BTreeSet<String> = signature["signatures"]
@@ -127,12 +259,21 @@ fn collect_signatures(value: &Value, origins: &[Origin], report: &mut Report, de
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
+                    .filter(|key| !key.is_empty())
                     .map(str::to_owned)
                     .collect();
-                if height.is_none() || keys.is_empty() {
+                if height.is_none()
+                    || keys.is_empty()
+                    || signature["signatures"].as_array().is_some_and(|entries| {
+                        entries.iter().any(|v| v.as_str().is_none_or(str::is_empty))
+                    })
+                {
                     report
                         .issues
                         .push(format!("Incomplete signature entry for {identity}"));
+                }
+                if keys.is_empty() {
+                    continue;
                 }
                 if let Some(existing) = report.signatures.iter_mut().find(|s| {
                     s.identity == *identity
@@ -189,6 +330,7 @@ fn source_label(config: &Config, source: &str) -> String {
 struct Fetcher {
     config: Config,
     client: RpcClient,
+    pinned: Option<String>,
     transactions: HashMap<String, (Value, String)>,
     failed: HashMap<String, String>,
     cancelled: bool,
@@ -219,7 +361,10 @@ impl Fetcher {
                 .iter()
                 .map(|e| crate::rpc::source_id("public-api", &e.url)),
         );
-        for source in sources.into_iter().filter(|_| !self.refresh) {
+        for source in sources
+            .into_iter()
+            .filter(|s| !self.refresh && self.pinned.as_ref().is_none_or(|p| p == s))
+        {
             if let Some(raw) = cache
                 .raw_rpc_response_async(
                     &source,
@@ -240,7 +385,18 @@ impl Fetcher {
         }
         ensure!(self.requests < 128, "Investigation RPC limit reached");
         self.requests += 1;
-        let output = match self.client.get_raw_transaction(txid).await {
+        let result = if let Some(source) = &self.pinned {
+            self.client
+                .call_on(source, "getrawtransaction", &[json!(txid), json!(1)])
+                .await
+                .map(|tx| (tx, source.clone()))
+        } else {
+            self.client
+                .get_raw_transaction(txid)
+                .await
+                .map(|output| (output.result, output.source_id))
+        };
+        let (output, source_id) = match result {
             Ok(output) => output,
             Err(error) => {
                 let message = error.to_string();
@@ -250,13 +406,13 @@ impl Fetcher {
             }
         };
         ensure!(
-            output.result["txid"].as_str() == Some(txid),
+            output["txid"].as_str() == Some(txid),
             "Source returned a different transaction"
         );
-        let source = source_label(&self.config, &output.source_id);
+        let source = source_label(&self.config, &source_id);
         self.transactions
-            .insert(txid.into(), (output.result.clone(), source.clone()));
-        Ok((output.result, source))
+            .insert(txid.into(), (output.clone(), source.clone()));
+        Ok((output, source))
     }
 }
 
@@ -265,7 +421,7 @@ impl Fetcher {
 pub async fn investigate(
     config: Config,
     root: OutpointRef,
-    seed: Value,
+    seed: Option<Value>,
     source: String,
     refresh: bool,
 ) -> Report {
@@ -283,15 +439,17 @@ pub async fn investigate(
             return report;
         }
     };
+    let pinned = seed.is_none().then(|| source.clone());
     let source = source_label(&config, &source);
+    report.source = Some(source.clone());
     let mut fetch = Fetcher {
         config,
         client,
-        transactions: if refresh {
-            HashMap::new()
-        } else {
-            HashMap::from([(root.txid.clone(), (seed, source))])
-        },
+        pinned,
+        transactions: seed
+            .filter(|_| !refresh)
+            .map(|tx| HashMap::from([(root.txid.clone(), (tx, source))]))
+            .unwrap_or_default(),
         failed: HashMap::new(),
         cancelled: false,
         requests: 0,
@@ -842,12 +1000,19 @@ async fn decode_parts(
         let params = json!([script]);
         ensure!(fetch.requests < 128, "Investigation RPC limit reached");
         fetch.requests += 1;
-        let output = fetch
-            .client
-            .call_with_raw::<Value>("decodescript", params.as_array().unwrap())
-            .await?;
+        let output = if let Some(source) = &fetch.pinned {
+            fetch
+                .client
+                .call_on(source, "decodescript", params.as_array().unwrap())
+                .await?
+        } else {
+            fetch
+                .client
+                .call_with_raw::<Value>("decodescript", params.as_array().unwrap())
+                .await?
+                .result
+        };
         let evidence = output
-            .result
             .get("notaryevidence")
             .context("Daemon did not decode the assembled evidence")?;
         let origins = group
@@ -880,6 +1045,64 @@ mod tests {
     fn system() -> SystemId {
         SystemId::try_from("i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV".to_owned()).unwrap()
     }
+    #[test]
+    fn pending_matches_outpoint_and_counts_distinct_votes_across_heights() {
+        let root = OutpointRef {
+            system_id: system(),
+            txid: "a".repeat(64),
+            vout: 2,
+        };
+        let foreign = SystemId::try_from("iHog9UCTrn95qpUBFCZ7kKz7qWdMA8MQ6N".to_owned()).unwrap();
+        let evidence = |height, vote| {
+            json!({"notaryevidence":{"evidence":{"chainobjects":[{
+                "vdxftype":SIGNATURE_TYPE,"value":{
+                    "systemid":foreign,"output":{"txid":"b".repeat(64),"voutnum":1},
+                    "confirmed":vote,"signatures":{(system().to_string()):{"blockheight":height,"signatures":["test"]}}
+                }
+            }]}}})
+        };
+        let mut data = json!({"lastconfirmed":0,"notarizations":[{},
+            {"txid":root.txid,"vout":1,"evidence":[evidence(5,true)]},
+            {"txid":root.txid,"vout":2,"evidence":[evidence(6,true), evidence(6,true),evidence(7,true),evidence(9,false)]}
+        ]});
+        let report = pending(&data, &root);
+        assert_eq!(report.status, Some("complete"));
+        assert_eq!(report.counts(), (1, 1));
+        assert_eq!(
+            report
+                .signatures
+                .iter()
+                .map(|s| s.height.unwrap())
+                .collect::<Vec<_>>(),
+            [6, 7, 9]
+        );
+        assert!(report.signatures.iter().all(|s| s.origins.is_empty()
+            && s.target.system_id == foreign
+            && s.target.txid == "b".repeat(64)));
+        data["notarizations"][2]["evidence"][0] = Value::Null;
+        assert_eq!(pending(&data, &root).status, Some("partial"));
+        data["notarizations"].as_array_mut().unwrap().swap(2, 0);
+        let stale = pending(&data, &root);
+        assert_eq!(stale.status, Some("stale"));
+        assert!(stale.signatures.is_empty());
+    }
+
+    #[test]
+    fn empty_pending_evidence_is_distinct_from_unavailable_and_stale() {
+        let root = OutpointRef {
+            system_id: system(),
+            txid: "a".repeat(64),
+            vout: 2,
+        };
+        let mut data = json!({"lastconfirmed":0,"notarizations":[{},{"txid":root.txid,"vout":2}]});
+        assert_eq!(pending(&data, &root).status, Some("empty"));
+        data["notarizations"][1]["evidence"] = json!([{}]);
+        assert_eq!(pending(&data, &root).status, Some("unavailable"));
+        data["notarizations"][1]["vout"] = json!(1);
+        assert_eq!(pending(&data, &root).status, Some("stale"));
+        assert_eq!(pending(&Value::Null, &root).status, Some("unavailable"));
+    }
+
     #[test]
     fn real_witness_preserves_signing_height_target_and_provenance_without_counting_twice() {
         let tx: Value = serde_json::from_str(include_str!(

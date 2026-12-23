@@ -13,6 +13,9 @@ from charts_terminal import wait
 from mouse_terminal import click
 
 
+BRIDGE = "i6j1rzjgrDhSmUYiTtp21J8Msiudv5hgt9"
+
+
 def key(n):
     return f"{n:064x}"
 
@@ -54,10 +57,11 @@ class Daemon(http.server.BaseHTTPRequestHandler):
         server = self.server
         server.calls.append((method, params))
         vrsc = server.chain == VRSC
-        tip = 5000 if vrsc else 1000
+        tip = server.tip
         error = None
         result = None
         if method == "getinfo":
+            server.observed_tip = tip
             result = dict(chainid=server.chain, testnet=False, blocks=tip, longestchain=tip,
                           connections=1, name="VRSC" if vrsc else "vDEX")
         elif method == "getblockchaininfo":
@@ -67,12 +71,12 @@ class Daemon(http.server.BaseHTTPRequestHandler):
         elif method == "getblockhash":
             result = key(int(params[0]) + 9000)
         elif method == "getcurrency":
-            subject = {"vrsc": VRSC, VRSC: VRSC, "veth": VETH, VETH: VETH}.get(
+            subject = {"bridge.vdex": BRIDGE, BRIDGE: BRIDGE, "vrsc": VRSC, VRSC: VRSC, "veth": VETH, VETH: VETH}.get(
                 params[0].lower() if not params[0].startswith("i") else params[0], VDEX
             )
             result = dict(currencyid=subject, systemid=subject, launchsystemid=VRSC,
-                          options={VRSC: 0, VDEX: 256, VETH: 128}[subject],
-                          name={VRSC: "VRSC", VDEX: "vDEX", VETH: "vETH"}[subject])
+                          options={VRSC: 0, VDEX: 256, VETH: 128, BRIDGE: 545}[subject],
+                          name={VRSC: "VRSC", VDEX: "vDEX", VETH: "vETH", BRIDGE: "Bridge.vDEX"}[subject])
         elif method == "getidentity" and vrsc and params == [VRSC]:
             result = dict(identity=dict(identityaddress=VRSC, name="VRSC", primaryaddresses=[]),
                           fullyqualifiedname="VRSC@", status="active", blockheight=0)
@@ -82,6 +86,16 @@ class Daemon(http.server.BaseHTTPRequestHandler):
                 gateway = row(110, key(500), 4800, 800, key(800))
                 gateway["notarization"]["proofroots"][1]["systemid"] = VETH
                 result = graph([gateway], [[0]])
+            elif params == [peer, True]:
+                result = json.loads(json.dumps(server.graph))
+                selected = result["notarizations"][-1]
+                selected["evidence"] = [dict(notaryevidence=dict(evidence=dict(chainobjects=[
+                    dict(vdxftype="iP1QT5ee7EP63WSrfjiMFc1dVJVSAy85cT", value=dict(
+                        systemid=VRSC, output=dict(txid=key(100), voutnum=1), confirmed=vote,
+                        signatures={VRSC: dict(blockheight=height, signatures=["test"])},
+                    )) for vote, height in [(True, 4800), (True, 4800), (False, tip if vrsc else 4801)]
+                ])))]
+                error = server.graph_error
             elif params != [peer, False, False]:
                 error = dict(code=-32602, message="Wrong perspective or evidence flags")
             else:
@@ -144,9 +158,19 @@ class Daemon(http.server.BaseHTTPRequestHandler):
 
 def daemon(chain, data):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Daemon)
+    server.tip = 5000 if chain == VRSC else 1000
     server.chain, server.graph, server.graph_error, server.calls = chain, data, None, []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def signer_columns(terminal):
+    rows = [line for line in terminal.screen().splitlines() if "Signing height" in line]
+    assert len(rows) == 2, rows
+    columns = {(line.index("·"), line.index("Signing height"), line.index("distinct key"))
+               for line in rows}
+    assert len(columns) == 1, rows
+    return columns.pop()
 
 
 def run():
@@ -165,7 +189,7 @@ def run():
                 f'[[connections]]\nnetwork="mainnet"\nchain="vDEX"\nconfig_file="{child}"\nstate="enabled"\n'
             )
             with patch.dict(os.environ, {"VERUS_EXPLORER_CLIPBOARD": "osc52"}):
-                terminal = Terminal(root, conf)
+                terminal = Terminal(root, conf, poll_interval=1)
             try:
                 terminal.key(b"/vETH@@\r")
                 wait(terminal, "Currency vETH")
@@ -216,6 +240,43 @@ def run():
                 wait(terminal, f"Confirmed  {key(200)}:0")
                 wait(terminal, "VRSC Active")
                 assert [params for method, params in vdex.calls if method == "getnotarizationdata"] == [[VRSC, False, False]]
+                wait(terminal, "F4 witnesses")
+                terminal.key(b"\x1bOS")
+                wait(terminal, "2 signature groups")
+                wait(terminal, "Signing height 4800")
+                terminal.key(b"\x1b")
+                wait(terminal, "vDEX view")
+                assert ("getnotarizationdata", [VRSC, True]) not in vdex.calls
+                terminal.key(b"j\x1bOS")
+                wait(terminal, "Confirming: 1 · Rejecting: 1")
+                wait(terminal, "Signing height 4801")
+                signer_columns(terminal)  # Mixed confirming and rejecting votes.
+                wait(terminal, key(100) + ":1")
+                assert ("getnotarizationdata", [VRSC, True]) in vdex.calls
+                assert ("getnotarizationdata", [VDEX, True]) not in vrsc.calls
+                assert "signers/evidence" not in terminal.screen()
+                terminal.key(b"\t")
+                wait(terminal, "subject:")
+                terminal.key(b"\t")
+                wait(terminal, "Signing height 4801")
+                terminal.key(b"l")
+                wait(terminal, "Primary addresses:")
+                terminal.key(b"\x1b")
+                wait(terminal, "Signing height 4801")
+                vdex.graph = graph(VDEX_ROWS[:1], [[0]])
+                terminal.key(b"r")
+                wait(terminal, "Notarization list changed")
+                assert "Signing height 4801" not in terminal.screen()
+                vdex.graph = graph(VDEX_ROWS, [[0, 1]])
+                vdex.graph_error = dict(code=-1, message="Unavailable")
+                terminal.key(b"r")
+                wait(terminal, "Evidence unavailable")
+                vdex.graph_error = None
+                terminal.key(b"r")
+                wait(terminal, "Signing height 4801")
+                terminal.key(b"\x1b")
+                wait(terminal, "vDEX view")
+                terminal.key(b"k")
                 terminal.key(b"\r")
                 wait(terminal, "Txid: " + key(200))
                 wait(terminal, "Notarization output 0: confirmed in vDEX view")
@@ -236,10 +297,12 @@ def run():
                                 if "Signing height 4800" in line)
                 display = selected.strip().split("·", 1)[0].lstrip("> ").strip()
                 assert display in ("VRSC", "VRSC@"), selected
+                resolved_columns = signer_columns(terminal)
                 assert click(terminal, "Signing height 4800", display) == VRSC
                 terminal.key(b"I")
                 assert any(line.split("·", 1)[0].strip().lstrip("> ").strip() == VRSC and "Signing height 4800" in line
                            for line in terminal.screen().splitlines()), terminal.screen()
+                assert signer_columns(terminal) == resolved_columns
                 terminal.key(b"Il")
                 wait(terminal, "Primary addresses:")
                 assert any(line.startswith("path ") and "Witnesses > ID" in line
@@ -294,6 +357,55 @@ def run():
                 wait(terminal, "VRSC view")
                 terminal.key(b"\x1b")
                 wait(terminal, "Unconfirmed in current view: 6")
+                # Only the visible consumer should re-read the observing chain.
+                def calls(evidence):
+                    return sum(method == "getnotarizationdata" and params[:2] == [VDEX, evidence]
+                               for method, params in vrsc.calls)
+
+                before = calls(False)
+                vrsc.graph = graph(VRSC_ROWS[:2], [[0, 1]])
+                vrsc.tip += 1
+                wait(terminal, "Unconfirmed in current view: 1")
+                assert calls(False) == before + 1 and calls(True) == 0
+                terminal.key(b"n")
+                wait(terminal, "2 rows · 1 unconfirmed")
+                vrsc.graph = graph(VRSC_ROWS[:3], [[0, 1, 2]])
+                vrsc.tip += 1
+                wait(terminal, "3 rows · 2 unconfirmed")
+                terminal.key(b"\x1b[F\x1bOS")
+                wait(terminal, "Signing height 5002")
+                before = calls(False)
+                vrsc.tip += 1
+                wait(terminal, "Signing height 5003")
+                assert calls(True) == 2 and calls(False) == before
+                terminal.key(b"l")
+                wait(terminal, "Primary addresses:")
+                vrsc.tip += 1
+                # The mock reconciliation warning can cover the header.
+                for _ in range(100):
+                    if vrsc.observed_tip == vrsc.tip:
+                        break
+                    terminal.read(.1)
+                assert vrsc.observed_tip == vrsc.tip
+                terminal.read(1.2)
+                assert calls(True) == 2 and calls(False) == before
+                terminal.key(b"\x1b")
+                wait(terminal, "Signing height 5004")
+                assert calls(True) == 3
+                terminal.key(b"\x1b")
+                wait(terminal, "3 rows · 2 unconfirmed")
+                terminal.key(b"\x1b")
+                wait(terminal, "Unconfirmed in current view: 2")
+                terminal.key(b"n\x1b[F\r")
+                wait(terminal, "Notarization output 0: unconfirmed in VRSC view")
+                vrsc.graph = graph([VRSC_ROWS[2]], [[0]])
+                vrsc.tip += 1
+                wait(terminal, "Notarization output 0: confirmed in VRSC view")
+                assert calls(True) == 3
+                terminal.key(b"\x1b")
+                wait(terminal, "1 rows · 0 unconfirmed")
+                terminal.key(b"\x1b")
+                wait(terminal, "Unconfirmed in current view: 0")
                 vrsc.graph = None
                 terminal.key(b"\x1b[15~")
                 wait(terminal, "No notarization data returned")
@@ -302,6 +414,19 @@ def run():
                 terminal.key(b"r")
                 wait(terminal, "Notarization data unavailable")
                 assert "Approve" not in terminal.screen()
+                terminal.key(b"/Bridge.vDEX@@\r")
+                wait(terminal, "Currency Bridge.vDEX")
+                wait(terminal, "Gateway converter")
+                vrsc.tip += 1
+                for _ in range(100):
+                    if vrsc.observed_tip == vrsc.tip:
+                        break
+                    terminal.read(.1)
+                assert vrsc.observed_tip == vrsc.tip
+                terminal.read(.5)
+                assert "Notarizations (current)" not in terminal.screen()
+                assert not any(method == "getnotarizationdata" and params[0] == BRIDGE
+                               for method, params in vrsc.calls)
             finally:
                 terminal.close()
             vrsc.graph_error = None
