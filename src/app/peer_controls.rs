@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    pub banned: Option<Result<usize, String>>,
+    pub bans: peer_bans::List,
     pub totals: Option<Result<NetTotals, String>>,
     pub prompt: Option<Prompt>,
     pub busy: bool,
@@ -19,7 +19,7 @@ pub(super) struct NetTotals {
 #[derive(Debug)]
 pub(super) struct Refresh {
     pub peers: Result<Vec<Value>, String>,
-    pub banned: Result<usize, String>,
+    pub banned: Result<Vec<peer_bans::Ban>, String>,
     pub totals: Option<Result<NetTotals, String>>,
 }
 
@@ -36,7 +36,11 @@ async fn read<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|error| format!("Invalid {method} response: {error}"))
 }
 
-pub(super) async fn refresh(config: &Config, snapshot: bool) -> Refresh {
+pub(super) async fn refresh(
+    config: &Config,
+    snapshot: bool,
+    database: Option<Arc<GeoIpDatabase>>,
+) -> Refresh {
     let client = RpcClient::new(config.daemon.clone());
     let (peers, banned, totals) = tokio::join!(
         read(&client, "getpeerinfo"),
@@ -49,9 +53,21 @@ pub(super) async fn refresh(config: &Config, snapshot: bool) -> Refresh {
             }
         },
     );
+    // Keep potentially large local GeoIP scans off the input and rendering thread.
+    let banned = match banned {
+        Ok(entries) => tokio::task::spawn_blocking(move || {
+            entries
+                .into_iter()
+                .map(|row| peer_bans::Ban::parse(row, database.as_deref()))
+                .collect()
+        })
+        .await
+        .map_err(|e| e.to_string()),
+        Err(error) => Err(error),
+    };
     Refresh {
         peers,
-        banned: banned.map(|entries| entries.len()),
+        banned,
         totals,
     }
 }
@@ -190,6 +206,12 @@ pub(super) fn key(
     tx: &UnboundedSender<AppEvent>,
     key: KeyCode,
 ) -> bool {
+    if state.peers.controls.bans.visible
+        && matches!(state.auxiliary, Some(AuxiliaryScreen::PeerBrowser))
+        && matches!(key, KeyCode::Char('a' | 'p'))
+    {
+        return false;
+    }
     let action = match (&state.auxiliary, key) {
         (Some(AuxiliaryScreen::PeerBrowser), KeyCode::Char('a')) => {
             if !state.peers.controls.busy {

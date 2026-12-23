@@ -17,6 +17,7 @@ mod json_dates;
 mod marketplace_trace;
 mod notarization_ui;
 mod oracle;
+mod peer_bans;
 mod peer_controls;
 mod registration_payments;
 mod reorg_ui;
@@ -579,6 +580,10 @@ enum AuxiliaryScreen {
         scroll: usize,
     },
     PeerBrowser,
+    BanDetail {
+        address: String,
+        scroll: usize,
+    },
     PeerDetail {
         peer_id: i64,
         mode: ViewMode,
@@ -2544,10 +2549,15 @@ fn spawn_search_loader(
     .abort_handle()
 }
 
-fn spawn_peer_loader(config: Config, tx: UnboundedSender<AppEvent>, snapshot: bool) {
+fn spawn_peer_loader(
+    config: Config,
+    tx: UnboundedSender<AppEvent>,
+    snapshot: bool,
+    database: Option<Arc<GeoIpDatabase>>,
+) {
     let generation = config.daemon.control.generation();
     tokio::spawn(async move {
-        let result = peer_controls::refresh(&config, snapshot).await;
+        let result = peer_controls::refresh(&config, snapshot, database).await;
         let _ = tx.send(AppEvent::Guarded {
             control: config.daemon.control.clone(),
             generation,
@@ -7184,10 +7194,18 @@ fn open_marketplace_root(state: &mut AppState) {
 fn toggle_peer_interface(state: &mut AppState) {
     let peer_is_open = matches!(
         state.auxiliary,
-        Some(AuxiliaryScreen::PeerBrowser | AuxiliaryScreen::PeerDetail { .. })
+        Some(
+            AuxiliaryScreen::PeerBrowser
+                | AuxiliaryScreen::BanDetail { .. }
+                | AuxiliaryScreen::PeerDetail { .. }
+        )
     ) || matches!(
         state.help_return,
-        Some(AuxiliaryScreen::PeerBrowser | AuxiliaryScreen::PeerDetail { .. })
+        Some(
+            AuxiliaryScreen::PeerBrowser
+                | AuxiliaryScreen::BanDetail { .. }
+                | AuxiliaryScreen::PeerDetail { .. }
+        )
     );
     if peer_is_open {
         state.auxiliary = None;
@@ -7201,11 +7219,16 @@ fn toggle_peer_interface(state: &mut AppState) {
         });
         return;
     }
+    state.peers.controls.bans.visible = false;
     state.auxiliary = Some(AuxiliaryScreen::PeerBrowser);
     state.peers.last_refresh = None;
 }
 
 fn close_auxiliary(state: &mut AppState) {
+    if matches!(state.auxiliary, Some(AuxiliaryScreen::BanDetail { .. })) {
+        state.auxiliary = Some(AuxiliaryScreen::PeerBrowser);
+        return;
+    }
     if matches!(state.auxiliary, Some(AuxiliaryScreen::Help { .. })) {
         state.auxiliary = state.help_return.take();
     } else {
@@ -7295,50 +7318,65 @@ fn handle_auxiliary_key(
             }
             _ => {}
         },
-        Some(AuxiliaryScreen::PeerBrowser) => match key {
-            KeyCode::Down | KeyCode::Char('j') => {
-                state.peers.selected =
-                    (state.peers.selected + 1).min(state.peers.records.len().saturating_sub(1));
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                state.peers.selected = state.peers.selected.saturating_sub(1);
-            }
-            KeyCode::Home => state.peers.selected = 0,
-            KeyCode::End => {
-                state.peers.selected = state.peers.records.len().saturating_sub(1);
-            }
-            KeyCode::PageDown => {
-                let page = usize::from(page_height / PEER_TILE_HEIGHT).max(1);
-                state.peers.selected = state
-                    .peers
-                    .selected
-                    .saturating_add(page)
-                    .min(state.peers.records.len().saturating_sub(1));
-            }
-            KeyCode::PageUp => {
-                let page = usize::from(page_height / PEER_TILE_HEIGHT).max(1);
-                state.peers.selected = state.peers.selected.saturating_sub(page);
-            }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                if let Some(peer) = state.peers.records.get(state.peers.selected) {
-                    state.auxiliary = Some(AuxiliaryScreen::PeerDetail {
-                        peer_id: peer.id,
-                        mode: ViewMode::Overview,
-                        json: JsonState::new(),
-                        scroll: 0,
-                    });
-                    state.log_feed.last_refresh = None;
-                }
-            }
-            KeyCode::Char('w') if state.peers.geoip_database.is_some() => {
-                state.peers.map_enabled = !state.peers.map_enabled;
-            }
-            KeyCode::Char('g') if !state.peers.geoip_downloading => {
-                state.peers.geoip_downloading = true;
-                spawn_geoip_download(state.peers.geoip_directory.clone(), event_tx.clone());
-            }
+        Some(AuxiliaryScreen::BanDetail { scroll, .. }) => match key {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => close_auxiliary(state),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = usize::MAX,
+            KeyCode::PageDown => *scroll = scroll.saturating_add(page_height.max(1) as usize),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(page_height.max(1) as usize),
             _ => {}
         },
+        Some(AuxiliaryScreen::PeerBrowser) => {
+            let bans = &mut state.peers.controls.bans;
+            let (selected, count) = if bans.visible {
+                let count = bans.rows().len();
+                (&mut bans.selected, count)
+            } else {
+                (&mut state.peers.selected, state.peers.records.len())
+            };
+            let last = count.saturating_sub(1);
+            let page = usize::from(page_height / PEER_TILE_HEIGHT).max(1);
+            match key {
+                KeyCode::Char('b') => {
+                    bans.visible = !bans.visible;
+                }
+                KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(last),
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Home => *selected = 0,
+                KeyCode::End => *selected = last,
+                KeyCode::PageDown => *selected = selected.saturating_add(page).min(last),
+                KeyCode::PageUp => *selected = selected.saturating_sub(page),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if bans.visible => {
+                    if let Some(row) = bans.rows().get(bans.selected) {
+                        state.auxiliary = Some(AuxiliaryScreen::BanDetail {
+                            address: row.address.clone(),
+                            scroll: 0,
+                        });
+                    }
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(peer) = state.peers.records.get(state.peers.selected) {
+                        state.auxiliary = Some(AuxiliaryScreen::PeerDetail {
+                            peer_id: peer.id,
+                            mode: ViewMode::Overview,
+                            json: JsonState::new(),
+                            scroll: 0,
+                        });
+                        state.log_feed.last_refresh = None;
+                    }
+                }
+                KeyCode::Char('w') if state.peers.geoip_database.is_some() => {
+                    state.peers.map_enabled = !state.peers.map_enabled;
+                }
+                KeyCode::Char('g') if !state.peers.geoip_downloading => {
+                    state.peers.geoip_downloading = true;
+                    spawn_geoip_download(state.peers.geoip_directory.clone(), event_tx.clone());
+                }
+                _ => {}
+            }
+        }
         Some(AuxiliaryScreen::PeerDetail {
             peer_id,
             mode,
@@ -7408,7 +7446,11 @@ fn request_peer_refresh_if_needed(
 ) {
     let active = matches!(
         state.auxiliary,
-        Some(AuxiliaryScreen::PeerBrowser | AuxiliaryScreen::PeerDetail { .. })
+        Some(
+            AuxiliaryScreen::PeerBrowser
+                | AuxiliaryScreen::BanDetail { .. }
+                | AuxiliaryScreen::PeerDetail { .. }
+        )
     );
     if !active || state.peers.loading {
         return;
@@ -7423,6 +7465,7 @@ fn request_peer_refresh_if_needed(
             config.clone(),
             tx.clone(),
             state.peers.controls.totals.is_none(),
+            state.peers.geoip_database.clone(),
         );
     }
 }
@@ -9082,7 +9125,7 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
             state.peers.last_refresh =
                 (!std::mem::take(&mut state.peers.controls.refresh_after_action))
                     .then(Instant::now);
-            state.peers.controls.banned = Some(result.banned);
+            state.peers.controls.bans.update(result.banned);
             if let Some(totals) = result.totals {
                 state.peers.controls.totals = Some(totals);
             }
@@ -12066,6 +12109,14 @@ fn clamp_scroll_positions(
                 body.height,
             )
         }
+        Some(AuxiliaryScreen::BanDetail { address, .. }) => {
+            let inner = detail_header_content(Block::bordered().inner(content_area));
+            wrapped_max_scroll(
+                &state.peers.controls.bans.detail(theme, address),
+                inner.width,
+                inner.height,
+            )
+        }
         Some(AuxiliaryScreen::PeerDetail {
             peer_id,
             mode: ViewMode::Overview,
@@ -12089,6 +12140,7 @@ fn clamp_scroll_positions(
     };
     match state.auxiliary.as_mut() {
         Some(AuxiliaryScreen::Help { scroll })
+        | Some(AuxiliaryScreen::BanDetail { scroll, .. })
         | Some(AuxiliaryScreen::PeerDetail {
             mode: ViewMode::Overview,
             scroll,
@@ -12410,6 +12462,10 @@ fn render(
 fn auxiliary_location_line(theme: &Theme, state: &AppState) -> Line<'static> {
     let label = match state.auxiliary {
         Some(AuxiliaryScreen::Help { .. }) => "help".to_string(),
+        Some(AuxiliaryScreen::BanDetail { .. }) => "ban details".into(),
+        Some(AuxiliaryScreen::PeerBrowser) if state.peers.controls.bans.visible => {
+            "banned peers".into()
+        }
         Some(AuxiliaryScreen::PeerBrowser) => "peers".to_string(),
         Some(AuxiliaryScreen::PeerDetail { peer_id, .. }) => format!("peer {peer_id}"),
         None => String::new(),
@@ -12726,6 +12782,7 @@ fn help_lines(theme: &Theme, state: &AppState, cache_path: &std::path::Path) -> 
             "Peers",
             &[
                 "` opens Peers. a adds a node to the daemon's node list. c clears bans after confirmation. p queues a ping to all peers.",
+                "b switches connected/banned lists and maps. Banned hosts use × and approximate subnet locations use ◇. Enter opens ban details.",
                 "j/k select | Enter opens peer | p/n adjacent peer | w map | g GeoIP | Esc back",
                 "In peer detail, x disconnects the selected peer and b bans its IP, each after confirmation.",
             ],
@@ -12818,6 +12875,12 @@ fn render_peer_browser(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, a
 }
 
 fn render_peer_list(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area: Rect) {
+    let bans = &state.peers.controls.bans;
+    let (count, cursor) = if bans.visible {
+        (bans.rows().len(), bans.selected)
+    } else {
+        (state.peers.records.len(), state.peers.selected)
+    };
     frame.render_widget(
         Paragraph::new("").style(Style::default().bg(theme.panel)),
         area,
@@ -12825,14 +12888,17 @@ fn render_peer_list(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area
     let header_area = Rect::new(area.x, area.y, area.width, area.height.min(1));
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(" Peers ", theme.focused()),
+            Span::styled(
+                if bans.visible { " Banned " } else { " Peers " },
+                theme.focused(),
+            ),
             Span::styled(
                 format!("{} connected", state.peers.records.len()),
                 theme.muted(),
             ),
             Span::styled(
-                match &state.peers.controls.banned {
-                    Some(Ok(count)) => format!(" · {count} banned"),
+                match &bans.result {
+                    Some(Ok(rows)) => format!(" · {} banned", rows.len()),
                     Some(Err(_)) => " · bans unavailable".into(),
                     None => " · bans loading".into(),
                 },
@@ -12855,20 +12921,19 @@ fn render_peer_list(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area
         area.height.saturating_sub(1),
     );
     let visible = usize::from(list_area.height / PEER_TILE_HEIGHT).max(1);
-    let start = state
-        .peers
-        .selected
-        .saturating_sub(visible.saturating_sub(1));
-    let content = scroll_view::content_area(list_area, state.peers.records.len() > visible);
-    for (index, peer) in state
-        .peers
-        .records
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible)
-    {
-        let selected = index == state.peers.selected;
+    if bans.visible && count == 0 {
+        frame.render_widget(
+            Paragraph::new(bans.empty_text())
+                .style(theme.muted())
+                .wrap(Wrap { trim: true }),
+            list_area,
+        );
+        return;
+    }
+    let start = cursor.saturating_sub(visible.saturating_sub(1));
+    let content = scroll_view::content_area(list_area, count > visible);
+    for index in start..count.min(start + visible) {
+        let selected = index == cursor;
         let tile_index = index - start;
         let tile_area = Rect::new(
             list_area.x,
@@ -12882,23 +12947,22 @@ fn render_peer_list(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area
                     .saturating_sub((tile_index as u16).saturating_mul(PEER_TILE_HEIGHT)),
             ),
         );
+        if bans.visible {
+            let tile =
+                bans.rows()[index].tile(theme, index, tile_content_area(tile_area).width, selected);
+            render_summary_tile(frame, theme, tile, tile_area);
+            continue;
+        }
         render_peer_summary_tile(
             frame,
             theme,
-            peer,
+            &state.peers.records[index],
             selected,
             current_unix_timestamp(),
             tile_area,
         );
     }
-    scroll_view::render(
-        frame,
-        theme,
-        list_area,
-        state.peers.records.len(),
-        start,
-        visible,
-    );
+    scroll_view::render(frame, theme, list_area, count, start, visible);
 }
 
 fn render_peer_summary_tile(
@@ -12984,7 +13048,11 @@ fn render_peer_summary_tile(
 }
 
 fn peer_location_label(peer: &PeerRecord) -> String {
-    if let Some(geo) = peer.geo.as_ref() {
+    location_label(peer.geo.as_ref(), peer.ip)
+}
+
+fn location_label(geo: Option<&GeoLocation>, ip: Option<IpAddr>) -> String {
+    if let Some(geo) = geo {
         return match (&geo.city, &geo.country_code, &geo.country) {
             (Some(city), Some(country_code), _) => format!("{city}, {country_code}"),
             (Some(city), None, _) => city.clone(),
@@ -12992,7 +13060,7 @@ fn peer_location_label(peer: &PeerRecord) -> String {
             _ => "located".to_string(),
         };
     }
-    if peer.ip.is_some_and(|ip| !geoip::is_public_ip(ip)) {
+    if ip.is_some_and(|ip| !geoip::is_public_ip(ip)) {
         "private/local".to_string()
     } else {
         "unresolved".to_string()
@@ -13035,7 +13103,7 @@ fn format_ping_time(seconds: f64) -> String {
     }
 }
 
-fn render_peer_map(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area: Rect) {
+fn connected_peer_pins(state: &AppState, area: Rect) -> Vec<PeerMapPin> {
     let mut pins = Vec::new();
     let mut private_index = 0;
     let mut unresolved_index = 0;
@@ -13066,6 +13134,16 @@ fn render_peer_map(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area:
             kind,
         });
     }
+    pins
+}
+
+fn render_peer_map(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area: Rect) {
+    let bans = &state.peers.controls.bans;
+    let pins = if bans.visible {
+        bans.pins()
+    } else {
+        connected_peer_pins(state, area)
+    };
     let canvas = Canvas::default()
         .background_color(theme.panel)
         .marker(Marker::Braille)
@@ -13079,7 +13157,15 @@ fn render_peer_map(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area:
         });
     frame.render_widget(canvas, area);
     render_peer_map_pins(frame, theme, &pins, area);
-    let status = geoip_status_text(&state.peers);
+    let status = if bans.visible {
+        format!(
+            "× host  ◇ approx. subnet  {}/{} located",
+            pins.len(),
+            bans.rows().len()
+        )
+    } else {
+        geoip_status_text(&state.peers)
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" map ", theme.focused()),
@@ -13098,7 +13184,9 @@ fn peer_map_pin_style(theme: &Theme, pin: &PeerMapPin) -> Style {
     match pin.kind {
         PeerMapPinKind::Located => theme.link(),
         PeerMapPinKind::Private => theme.warning(),
-        PeerMapPinKind::Unresolved => theme.negative(),
+        PeerMapPinKind::Unresolved | PeerMapPinKind::Banned | PeerMapPinKind::BannedSubnet => {
+            theme.negative()
+        }
     }
 }
 
@@ -13126,7 +13214,8 @@ fn render_peer_map_pins(frame: &mut Frame<'_>, theme: &Theme, pins: &[PeerMapPin
             let glyph = match pin.kind {
                 PeerMapPinKind::Located => "●",
                 PeerMapPinKind::Private => "◆",
-                PeerMapPinKind::Unresolved => "×",
+                PeerMapPinKind::Unresolved | PeerMapPinKind::Banned => "×",
+                PeerMapPinKind::BannedSubnet => "◇",
             };
             let style = peer_map_pin_style(theme, pin);
             frame.render_widget(
@@ -13208,6 +13297,8 @@ fn latitude_to_row(latitude: f64, height: u16) -> i32 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerMapPinKind {
+    Banned,
+    BannedSubnet,
     Located,
     Private,
     Unresolved,
@@ -13229,7 +13320,7 @@ fn render_map_disabled(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, a
             Line::from(""),
             Line::from(status),
             Line::from("Press g to download/update DB-IP City Lite and ASN Lite."),
-            Line::from("Once installed, press m to toggle the map."),
+            Line::from("Once installed, press w to toggle the map."),
             Line::from(""),
             Line::from(Span::styled(
                 "GeoIP by DB-IP.com (CC BY 4.0)",
@@ -13550,6 +13641,22 @@ fn render_auxiliary(
         AuxiliaryScreen::Help { scroll } => {
             render_help(frame, theme, state, &config.cache_path, *scroll, area)
         }
+        AuxiliaryScreen::BanDetail { address, scroll } => {
+            let panel = Block::bordered()
+                .title(" Ban details ")
+                .border_style(theme.muted());
+            let inner = detail_header_content(panel.inner(area));
+            frame.render_widget(panel, area);
+            scroll_view::paragraph(
+                frame,
+                theme,
+                Paragraph::new(state.peers.controls.bans.detail(theme, address))
+                    .style(theme.base())
+                    .wrap(Wrap { trim: false }),
+                inner,
+                *scroll,
+            );
+        }
         AuxiliaryScreen::PeerBrowser => render_peer_browser(frame, theme, state, area),
         AuxiliaryScreen::PeerDetail {
             peer_id,
@@ -13695,8 +13802,12 @@ fn footer_paragraph(state: &AppState, theme: &Theme, mouse_capture: bool) -> Par
             Some(AuxiliaryScreen::Help { .. }) => {
                 "j/k or arrows scroll | c clear cache | t time display | y clipboard test | Esc back"
             }
+            Some(AuxiliaryScreen::BanDetail { .. }) => "j/k scroll | h/Esc back",
+            Some(AuxiliaryScreen::PeerBrowser) if state.peers.controls.bans.visible => {
+                "b connected | j/k select | Enter details | w map | g GeoIP | c clear bans | Esc back"
+            }
             Some(AuxiliaryScreen::PeerBrowser) => {
-                "a add node | c clear bans | p ping all | j/k select | Enter open | w map | g GeoIP | Esc back"
+                "b banned | a add node | c clear bans | p ping all | j/k select | Enter open | w map | g GeoIP | Esc back"
             }
             Some(AuxiliaryScreen::PeerDetail {
                 mode: ViewMode::Overview,

@@ -495,7 +495,7 @@ def run_mempool():
 def run_peers():
     server = daemon(VRSC)
     address = '[2001:db8::1]:27486'
-    bans = [dict(address='192.0.2.1/32')]
+    bans = [dict(address='192.0.2.0/255.255.255.0', banned_until=2000000000)]
 
     def clear_bans(_):
         bans.clear()
@@ -530,6 +530,19 @@ def run_peers():
                 assert snapshot_border.index('┐') - snapshot_border.index('┌') + 1 == 52, screen
                 wait(terminal, '12345 bytes')
                 wait(terminal, '67890 bytes')
+                terminal.key(b'b')
+                wait(terminal, 'Subnet (approx.)')
+                wait(terminal, '192.0.2.0/255.255.255.0')
+                terminal.key(b'\r')
+                wait(terminal, 'Ban details')
+                wait(terminal, 'Created: Not reported')
+                wait(terminal, '2033-05-18')
+                terminal.key(b'bx')
+                assert 'setban' not in server.calls and 'disconnectnode' not in server.calls
+                terminal.key(ESC)
+                wait(terminal, 'b connected')
+                terminal.key(b'b')
+                wait(terminal, 'b banned')
                 terminal.key(b'a')
                 wait(terminal, 'Add node')
                 terminal.key(b'\r')
@@ -543,7 +556,9 @@ def run_peers():
                 wait(terminal, 'Clear all bans on this daemon?')
                 terminal.key(ESC)
                 assert 'clearbanned' not in server.calls
-                terminal.key(b'cy')
+                terminal.key(b'bcy')
+                wait(terminal, 'No banned addresses or subnets.')
+                terminal.key(b'b')
                 wait(terminal, '1 connected · 0 banned')
                 wait(terminal, 'p ping all')
                 terminal.key(b'p')
@@ -577,6 +592,9 @@ def run_peers():
                 terminal.key(b'yh')
                 wait(terminal, '1 connected · 1 banned')
                 assert ('setban', ['2001:db8::1', 'add']) in server.requests
+                terminal.key(b'b')
+                wait(terminal, '[1] 2001:db8::1')
+                wait(terminal, 'Expiry unknown')
                 assert server.calls.count('getnettotals') == 1, server.calls
                 assert_quits(terminal)
             finally:

@@ -39,7 +39,8 @@ Function keys open workspaces and investigation tools. F5 refreshes the current 
 - `a` / `Shift-A` in Marketplace: select the next / previous association, wrapping at either end; preserve that association across offers and breadcrumb navigation
 - `s` / `Shift-S` in Marketplace: cycle sort fields forward / backward (expiry, name, ask amount, listing age); `r` reverses ascending/descending order. Changing sorting returns to the top.
 - Backtick: toggle the local-daemon peer browser without changing blockchain history
-- `w` in the peer browser: toggle the world map
+- `b` in the peer browser switches between connected peers and the local daemon’s ban list. Use `j/k` to select a row and highlight its numbered pin, then Enter for details. `h` or Esc returns to the list. The daemon reports the address and expiry. Carbide shows the reason, creation time and total duration only when supplied or derivable.
+- `w` toggles the world map. Red `×` pins mark banned hosts. A `◇` marks an approximate subnet location based on its network address. Entries without a known location remain in the list. Lookups use local GeoIP files and send no peer addresses to an external service.
 - `a` in Peers adds a node to the local daemon's node list. Press `c` and confirm to clear its ban list. Pressing `p` queues a ping to all connected peers. The list shows connected peers and banned entries, and the traffic tile is a one-time network totals snapshot.
 - In a peer's Overview or JSON view, press `x` to disconnect or `b` to ban the peer’s IP. The confirmation identifies the target. Peer Overview groups connection, traffic and latency, and chain progress fields. The Peer log panel reads the local `debug.log` beside the daemon configuration file and shows recent entries containing the peer’s IP or address.
 - `F1` or `?`: open or close the keyboard reference
