@@ -307,6 +307,15 @@ def run_dashboard():
                     short in line for short, line in zip(expected, tx_rows)
                 ), screen
                 assert '850 bytes' in screen and f'Block {tip_height}' in screen, screen
+                assert all('◆' not in row for row in tx_rows), screen
+                terminal.key(b'j')
+                screen = terminal.read(.2)
+                linked = [line for line in screen.splitlines() if 'txid ' in line and '◆' in line[midpoint:]]
+                assert len(linked) == 2 and all(tx in row for tx, row in zip(expected[:2], linked)), screen
+                terminal.key(b'\t')
+                screen = terminal.read(.2)
+                assert any(f'◆ height {tip_height}' in row for row in screen.splitlines()), screen
+                terminal.key(b'\x1b[Z\x1b[H')
                 terminal.key(b'\rl\x1b[C')
                 screen = terminal.screen()
                 assert '> Stream Blocks' in screen and 'Block Header' not in screen, screen
@@ -330,9 +339,11 @@ def run_dashboard():
                 wait(terminal, earlier)
                 terminal.key(ESC)
                 terminal.key(b'\x1b[Zj')
-                selected_height = reported_tip
+                # BackTab focuses the containing block. Moving down selects its predecessor.
+                selected_height = tip_height - 1
                 reported_tip += 1
-                wait(terminal, f'height {reported_tip}')
+                # The new tip may be above the visible block window.
+                wait(terminal, f'tip {reported_tip}/{reported_tip}')
                 terminal.key(b'\r')
                 wait(terminal, 'Block Header')
                 wait(terminal, f'Height: {selected_height}')

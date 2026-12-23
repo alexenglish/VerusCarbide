@@ -280,6 +280,7 @@ struct ObjectStore {
 
 #[derive(Debug, Clone)]
 struct DashboardTransaction {
+    block_index: usize,
     block: BlockHash,
     position: usize,
     txid: Txid,
@@ -335,6 +336,37 @@ impl DashboardState {
 
     fn selected_block_hash(&self) -> Option<&BlockHash> {
         self.recent_blocks.get(self.selected_block_index()?)
+    }
+
+    // Transactions are contiguous in recent_blocks order, including when
+    // some blocks have no displayable transactions.
+    fn first_transaction(&self) -> Option<usize> {
+        let block = self.selected_block_index()?;
+        let first = self
+            .recent_transactions
+            .partition_point(|tx| tx.block_index < block);
+        self.recent_transactions
+            .get(first)
+            .filter(|tx| tx.block_index == block)
+            .map(|_| first)
+    }
+
+    fn follow_selection(&mut self) {
+        if self.transactions_focused {
+            self.block_cursor = self
+                .recent_transactions
+                .get(self.selected_transaction)
+                .map_or(0, |tx| tx.block_index + 1);
+        } else {
+            self.selected_transaction = self.first_transaction().unwrap_or(0);
+        }
+    }
+
+    fn switch_pane(&mut self) {
+        self.transactions_focused = !self.transactions_focused;
+        if self.transactions_focused {
+            self.follow_selection();
+        }
     }
 
     fn restore_block_selection(&mut self, hash: Option<BlockHash>) {
@@ -5662,7 +5694,7 @@ fn run_loop(
                     move_dashboard_selection(&mut state.dashboard, -1);
                 }
                 KeyCode::Tab | KeyCode::BackTab if matches!(state.screen, Screen::Dashboard) => {
-                    state.dashboard.transactions_focused = !state.dashboard.transactions_focused;
+                    state.dashboard.switch_pane();
                 }
                 code if matches!(state.screen, Screen::Dashboard) && is_open_key(code) => {
                     if state.dashboard.transactions_focused {
@@ -9242,8 +9274,9 @@ fn rebuild_dashboard_transactions(state: &mut AppState) {
     dashboard.recent_transactions = dashboard
         .recent_blocks
         .iter()
-        .filter_map(|hash| state.store.block(hash))
-        .filter(|block| {
+        .enumerate()
+        .filter_map(|(index, hash)| Some((index, state.store.block(hash)?)))
+        .filter(|(_, block)| {
             if let Some(branch) = &state.store.chain.reconciled {
                 branch.canonical_block(&block.summary.hash).is_some()
                     || dashboard.linked_history.contains(&block.summary.hash)
@@ -9251,29 +9284,36 @@ fn rebuild_dashboard_transactions(state: &mut AppState) {
                 state.store.chain.block_badge(&block.summary.hash) != Some(StatusBadge::Orphaned)
             }
         })
-        .flat_map(|block| {
+        .flat_map(|(block_index, block)| {
             block
                 .summary
                 .tx
                 .iter()
                 .enumerate()
                 .rev()
-                .map(|(position, summary)| (&block.summary.hash, position, &summary.txid))
-        })
-        .map(|(block, position, txid)| DashboardTransaction {
-            block: block.clone(),
-            position,
-            txid: txid.clone(),
+                .map(move |(position, summary)| DashboardTransaction {
+                    block_index,
+                    block: block.summary.hash.clone(),
+                    position,
+                    txid: summary.txid.clone(),
+                })
         })
         .collect();
-    dashboard.selected_transaction = selected
-        .and_then(|(block, txid)| {
-            dashboard
-                .recent_transactions
-                .iter()
-                .position(|entry| entry.txid == txid && entry.block == block)
-        })
-        .unwrap_or(0);
+    let restored = selected.and_then(|(block, txid)| {
+        dashboard
+            .recent_transactions
+            .iter()
+            .position(|entry| entry.txid == txid && entry.block == block)
+    });
+    dashboard.selected_transaction = restored.unwrap_or(0);
+    if dashboard.transactions_focused
+        || dashboard
+            .recent_transactions
+            .get(dashboard.selected_transaction)
+            .is_none_or(|tx| Some(tx.block_index) != dashboard.selected_block_index())
+    {
+        dashboard.follow_selection();
+    }
 }
 
 fn update_peers(state: &mut AppState, values: Vec<Value>) {
@@ -10378,6 +10418,7 @@ fn select_summary_boundary(state: &mut AppState, end: bool) {
         Screen::Dashboard => {
             let (selected, count) = state.dashboard.selection();
             *selected = if end { count.saturating_sub(1) } else { 0 };
+            state.dashboard.follow_selection();
         }
         Screen::Mempool => {
             state.mempool.selected = if end {
@@ -10816,6 +10857,7 @@ fn set_navigation_root(state: &mut AppState, screen: Screen) {
     if matches!(screen, Screen::Dashboard) {
         state.dashboard.block_cursor = 0;
         state.dashboard.transactions_focused = false;
+        state.dashboard.follow_selection();
     }
     replace_navigation_root(&mut state.screen_stack, &mut state.screen, screen);
 }
@@ -10943,6 +10985,7 @@ fn move_dashboard_selection(dashboard: &mut DashboardState, delta: isize) {
     *selected = selected
         .saturating_add_signed(delta)
         .min(count.saturating_sub(1));
+    dashboard.follow_selection();
 }
 
 fn select_next_mempool_transaction(state: &mut AppState) {
@@ -14017,7 +14060,7 @@ fn render_dashboard(
                 },
             ),
         ]),
-        Line::from("Use Up/Down or j/k to select a block. Enter/Right/l opens it."),
+        Line::from("j/k select · Tab switches panes · ◆ linked · Enter opens"),
     ])
     .style(theme.base())
     .wrap(Wrap { trim: true });
@@ -14709,7 +14752,12 @@ fn render_dashboard_transactions(
     };
     let content = scroll_view::content_area(inner, count > 1);
     let radius = usize::from(inner.height);
-    let selected = dashboard.selected_transaction;
+    // Start with the first member of a linked group. A round trip through
+    // Tab still remembers the exact transaction for keyboard navigation.
+    let linked_start = (!dashboard.transactions_focused)
+        .then(|| dashboard.first_transaction())
+        .flatten();
+    let selected = linked_start.unwrap_or(dashboard.selected_transaction);
     let base = selected.saturating_sub(radius);
     let end = (selected + radius + 1).min(count);
     let currency = native_currency_name(config, &state.store);
@@ -14752,8 +14800,17 @@ fn render_dashboard_transactions(
         .iter()
         .map(|tile| wrapped_tile_height(&tile.lines, width))
         .collect();
+    let anchor = selected.saturating_sub(base);
+    let group_end = if linked_start.is_some() {
+        dashboard.recent_transactions[base..end]
+            .partition_point(|entry| entry.block_index < dashboard.block_cursor)
+    } else {
+        anchor + 1
+    };
     let (first, last) =
-        variable_height_visible_range(&heights, selected.saturating_sub(base), inner.height);
+        visible_group_by_height(heights.len(), anchor..group_end, inner.height, |i| {
+            heights[i]
+        });
     let range = if count == 0 {
         "0 of 0".into()
     } else {
@@ -14784,11 +14841,15 @@ fn render_dashboard_transactions(
     }
     let rows = Layout::vertical(heights[first..last].iter().copied().map(Constraint::Length))
         .split(content);
-    for (row, tile) in rows
+    for (offset, (row, tile)) in rows
         .iter()
         .zip(tiles.into_iter().skip(first).take(last - first))
+        .enumerate()
     {
         render_summary_tile(frame, theme, tile, *row);
+        if linked_start.is_some() && (anchor..group_end).contains(&(first + offset)) {
+            highlight_linked_tile(frame, theme, *row);
+        }
     }
     scroll_view::render(frame, theme, inner, count, base + first, last - first);
     base + first..base + last
@@ -14901,6 +14962,9 @@ fn render_block_tiles(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, ar
             continue;
         };
         render_block_tile(frame, theme, &state.store, block, focused, *row);
+        if dashboard.transactions_focused && index == selected {
+            highlight_linked_tile(frame, theme, *row);
+        }
     }
     scroll_view::render(frame, theme, inner, row_count, base + first, last - first);
     let next_line = inner.y
@@ -14970,6 +15034,27 @@ fn block_summary_tile_height(
 ) -> u16 {
     let width = tile_content_width(width);
     wrapped_tile_height(&block_tile_lines(theme, store, block, width), width)
+}
+
+/// Tint ordinary tile cells only. Badges, the scrollbar and the blank
+/// separator below each tile retain their own backgrounds.
+fn highlight_linked_tile(frame: &mut Frame<'_>, theme: &Theme, area: Rect) {
+    if area.width <= 2 {
+        return;
+    }
+    let content = tile_content_area(area);
+    for y in area.y..content.bottom() {
+        let buffer = frame.buffer_mut();
+        buffer[(area.x, y)]
+            .set_symbol(if y == area.y { "◆" } else { "│" })
+            .set_style(theme.link());
+        for x in area.x + 1..area.right() {
+            let cell = &mut buffer[(x, y)];
+            if cell.bg == theme.background {
+                cell.set_bg(theme.linked_tile);
+            }
+        }
+    }
 }
 
 fn render_block_tile(
@@ -18350,6 +18435,19 @@ fn identity_header_lines(
     } else if identity["flags"].as_u64() == Some(0) {
         lines.push(Line::from(Span::styled("No flags set", theme.muted())));
     }
+    if let Some(map) = identity["contentmultimap"].as_object() {
+        let keys = map
+            .values()
+            .filter(|values| values.as_array().is_some_and(|v| !v.is_empty()))
+            .count();
+        if keys > 0 {
+            let unit = if keys == 1 { "key" } else { "keys" };
+            lines.push(Line::from(Span::styled(
+                format!(" Content Multimap ({keys} {unit}) "),
+                theme.status_badge(),
+            )));
+        }
+    }
     let offer_labels = identity_offer_labels(state, own_address);
     if !offer_labels.is_empty() {
         lines.insert(
@@ -18907,15 +19005,37 @@ fn visible_range_by_height(
     count: usize,
     selected: usize,
     available_height: u16,
+    height_at: impl FnMut(usize) -> u16,
+) -> (usize, usize) {
+    visible_group_by_height(
+        count,
+        selected..selected.saturating_add(1),
+        available_height,
+        height_at,
+    )
+}
+
+fn visible_group_by_height(
+    count: usize,
+    group: Range<usize>,
+    available_height: u16,
     mut height_at: impl FnMut(usize) -> u16,
 ) -> (usize, usize) {
     if count == 0 {
         return (0, 0);
     }
-    let selected = selected.min(count - 1);
-    let mut first = selected;
-    let mut last = selected + 1;
-    let mut used = height_at(selected);
+    let mut first = group.start.min(count - 1);
+    let mut last = first + 1;
+    let mut used = height_at(first);
+    // Reserve room for the linked group before centering it in the pane.
+    while last < group.end.min(count) {
+        let next = used.saturating_add(height_at(last));
+        if next > available_height {
+            break;
+        }
+        used = next;
+        last += 1;
+    }
     let mut before_budget = available_height.saturating_sub(used) / 2;
     while first > 0 {
         let height = height_at(first - 1);
@@ -22364,6 +22484,97 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_links_follow_focus_live_inserts_and_empty_blocks() {
+        let mut state = regression_state();
+        state.screen = Screen::Dashboard;
+        let mut empty = test_block(2, "empty", "");
+        empty.summary.tx.clear();
+        merge_dashboard_blocks(
+            &mut state,
+            vec![
+                test_block(1, "old", "first"),
+                empty,
+                test_block(3, "new", "last"),
+            ],
+        );
+        move_dashboard_selection(&mut state.dashboard, 2);
+        assert_eq!(state.dashboard.first_transaction(), None);
+        select_summary_boundary(&mut state, true);
+        assert_eq!(state.dashboard.selected_transaction, 1);
+        state.dashboard.switch_pane();
+        merge_dashboard_blocks(&mut state, vec![test_block(4, "tip", "latest")]);
+        assert_eq!(state.dashboard.selected_transaction, 2);
+        assert_eq!(state.dashboard.block_cursor, 4);
+        move_dashboard_selection(&mut state.dashboard, -1);
+        assert_eq!(state.dashboard.selected_block_hash().unwrap(), "new");
+        state.dashboard.switch_pane();
+        merge_dashboard_blocks(&mut state, vec![test_block(5, "next", "another")]);
+        assert_eq!(state.dashboard.block_cursor, 3);
+        assert_eq!(state.dashboard.selected_transaction, 2);
+        select_summary_boundary(&mut state, false);
+        assert_eq!(state.dashboard.selected_transaction, 0);
+        assert!(state.dashboard.first_transaction().is_none());
+    }
+
+    #[test]
+    fn dashboard_long_group_starts_at_first_match_and_tab_restores_transaction() {
+        let mut state = regression_state();
+        state.screen = Screen::Dashboard;
+        let config = regression_config();
+        let theme = Theme::desert(crate::cli::EmojiMode::Off);
+        let mut blocks: Vec<_> = (1..=30)
+            .map(|height| test_block(height, &format!("b{height}"), &format!("tx{height}")))
+            .collect();
+        blocks[4].summary.tx = (0..40)
+            .map(|n| TransactionSummary {
+                txid: format!("group-{n}"),
+                raw: None,
+            })
+            .collect();
+        merge_dashboard_blocks(&mut state, blocks);
+        move_dashboard_selection(&mut state.dashboard, 26);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 32)).unwrap();
+        let mut visible = 0..0;
+        terminal
+            .draw(|frame| {
+                visible = render_dashboard(frame, &config, &theme, &state, 0, frame.area());
+            })
+            .unwrap();
+        assert_eq!(visible.start, 25);
+        assert!((2..40).contains(&visible.len()));
+        let buffer = terminal.backend().buffer();
+        let linked: Vec<_> = (0..32)
+            .filter(|&y| buffer[(82, y)].symbol() == "◆")
+            .collect();
+        assert_eq!(linked.len(), visible.len());
+        assert_eq!(buffer[(83, linked[0])].bg, theme.linked_tile);
+        state.dashboard.switch_pane();
+        move_dashboard_selection(&mut state.dashboard, 30);
+        state.dashboard.switch_pane();
+        state.dashboard.switch_pane();
+        assert_eq!(state.dashboard.selected_transaction, 55);
+        assert_eq!(state.dashboard.block_cursor, 26);
+        move_dashboard_selection(&mut state.dashboard, 10);
+        assert_eq!(state.dashboard.block_cursor, 27);
+        terminal
+            .draw(|frame| {
+                render_dashboard(frame, &config, &theme, &state, 0, frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            (0..32).filter(|&y| buffer[(0, y)].symbol() == "◆").count(),
+            1
+        );
+        assert_eq!(
+            (0..32)
+                .filter(|&y| buffer[(82, y)].symbol() == SELECTION_MARKER)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn dashboard_paints_the_full_center_gap_with_the_page_background() {
         let config = regression_config();
         let theme = Theme::desert(crate::cli::EmojiMode::Off);
@@ -22483,10 +22694,11 @@ mod tests {
             })
             .collect();
         merge_dashboard_blocks(&mut state, blocks);
-        // Keep the block column's prefetch window away from these transactions.
-        state.dashboard.block_cursor = state.dashboard.recent_blocks.len();
-        state.dashboard.transactions_focused = true;
+        state.dashboard.switch_pane();
         select_summary_boundary(&mut state, true);
+        assert_eq!(state.dashboard.block_cursor, 1);
+        // Isolate visible-row hydration from the block column's prefetch.
+        state.dashboard.block_cursor = state.dashboard.recent_blocks.len();
 
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 90)).unwrap();
         let mut viewport = None;
@@ -23353,6 +23565,38 @@ mod tests {
         assert_eq!(outputs[0].annotations, ["Unlock height 1008079"]);
         assert!(outputs[1].tags.is_empty());
         assert!(outputs[1].annotations.is_empty());
+    }
+
+    #[test]
+    fn content_multimap_badge_counts_populated_keys_on_the_viewed_version() {
+        let config = regression_config();
+        let state = regression_state();
+        let theme = Theme::desert(crate::cli::EmojiMode::Off);
+        let mut version = test_identity_version("i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV", "VRSC@", 1);
+        let badge = |version: &IdentityVersionRecord| {
+            identity_header_lines(&config, &theme, &state, version, None, 80)
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .find(|s| s.contains("Content Multimap"))
+        };
+        assert!(badge(&version).is_none());
+        for empty in [json!(null), json!({}), json!({"empty":[],"bad":false})] {
+            version.raw_json["identity"]["contentmultimap"] = empty;
+            assert!(badge(&version).is_none());
+        }
+        version.raw_json["identity"]["contentmultimap"] = json!({"first":["01","02"],"empty":[]});
+        assert!(
+            badge(&version)
+                .unwrap()
+                .contains("Content Multimap (1 key)")
+        );
+        version.raw_json["identity"]["contentmultimap"]["second"] = json!([{"version":1}]);
+        assert!(
+            badge(&version)
+                .unwrap()
+                .contains("Content Multimap (2 keys)")
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub const SELECTION_MARKER: &str = ">";
 pub struct Theme {
     pub background: Color,
     pub panel: Color,
+    pub linked_tile: Color,
     pub search_placeholder: Color,
     search_background: Color,
     search_focus_background: Color,
@@ -35,6 +36,7 @@ impl Theme {
         Self {
             background: Color::Rgb(51, 51, 51),
             panel: Color::Rgb(28, 28, 28),
+            linked_tile: Color::Rgb(36, 62, 87),
             search_placeholder: Color::Rgb(127, 142, 158),
             search_background: Color::Rgb(24, 36, 49),
             search_focus_background: Color::Rgb(42, 58, 74),
