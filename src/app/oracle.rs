@@ -57,11 +57,12 @@ impl Oracle {
     }
 
     pub(super) fn transaction(&self, tx: &Value) -> bool {
-        tx["vout"].as_array().is_some_and(|outputs| {
-            outputs
-                .iter()
-                .any(|o| self.identity(&o["scriptPubKey"]["identityprimary"]))
-        })
+        crate::domain::identity_operations(tx)
+            .into_iter()
+            .any(|(index, op)| {
+                op == crate::domain::IdentityOperation::Update
+                    && self.identity(&tx["vout"][index]["scriptPubKey"]["identityprimary"])
+            })
     }
 
     pub(super) fn identity(&self, id: &Value) -> bool {

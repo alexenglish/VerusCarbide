@@ -102,6 +102,7 @@ pub enum TransactionTag {
     PrivateOutput,
     NameCommitment,
     IdentityRegistration,
+    IdentityImport,
     IdentityUpdate,
     OracleUpdate,
     Output(OutputTag),
@@ -120,6 +121,7 @@ impl TransactionTag {
             Self::PrivateOutput => "Private Output",
             Self::NameCommitment => "Name Commitment",
             Self::IdentityRegistration => "Identity Registration",
+            Self::IdentityImport => "Identity Import",
             Self::IdentityUpdate => "Identity Update",
             Self::OracleUpdate => "Oracle Update",
             Self::Output(tag) => tag.kind.label(),
@@ -236,7 +238,6 @@ impl TransactionSummary {
             return Vec::new();
         };
         let mut tags = Vec::new();
-        let text = raw.to_string().to_ascii_lowercase();
 
         if raw
             .get("vin")
@@ -257,13 +258,11 @@ impl TransactionSummary {
         if has_name_commitment_output(raw) {
             tags.push(TransactionTag::NameCommitment);
         }
-        if is_identity_registration(raw)
-            || text.contains("identityregistration")
-            || text.contains("identity registration")
-        {
-            tags.push(TransactionTag::IdentityRegistration);
-        } else if text.contains("identity") {
-            tags.push(TransactionTag::IdentityUpdate);
+        for operation in identity_operations(raw).values() {
+            let tag = operation.tag();
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
         }
         tags.extend(
             transaction_output_tags(raw)
@@ -275,22 +274,96 @@ impl TransactionSummary {
     }
 }
 
-fn is_identity_registration(raw: &Value) -> bool {
-    let mut primary = false;
-    let mut reservation = false;
-    for script in raw
-        .get("vout")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|output| output.get("scriptPubKey"))
-        .filter_map(Value::as_object)
-    {
-        primary |= script.contains_key("identityprimary");
-        reservation |= script.contains_key("identityreservation")
-            || script.contains_key("identityadvancedreservation");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityOperation {
+    Registration,
+    Import,
+    Update,
+}
+
+impl IdentityOperation {
+    pub(crate) fn tag(self) -> TransactionTag {
+        match self {
+            Self::Registration => TransactionTag::IdentityRegistration,
+            Self::Import => TransactionTag::IdentityImport,
+            Self::Update => TransactionTag::IdentityUpdate,
+        }
     }
-    primary && reservation
+}
+
+/// Only a decoded primary output publishes identity state. A transaction can
+/// publish several identities, so neither a reservation nor an import applies
+/// to every primary in the transaction.
+pub(crate) fn identity_operations(
+    raw: &Value,
+) -> std::collections::BTreeMap<usize, IdentityOperation> {
+    let mut operations = std::collections::BTreeMap::new();
+    let Some(outputs) = raw["vout"].as_array() else {
+        return operations;
+    };
+    let mut primaries = Vec::new();
+    let mut reservations = std::collections::HashSet::new();
+    let mut imports = Vec::new();
+    for (index, output) in outputs.iter().enumerate() {
+        let Some(script) = output["scriptPubKey"].as_object() else {
+            continue;
+        };
+        if let Some(id) = script
+            .get("identityprimary")
+            .and_then(|id| id["identityaddress"].as_str())
+            && id.len() == 34
+            && id.starts_with('i')
+            && crate::world::decode_identity(id).is_ok()
+        {
+            primaries.push((index, id));
+        }
+        for key in [
+            "identityreservation",
+            "identityadvancedreservation",
+            "identityregistration",
+        ] {
+            if let Some(id) = script.get(key).and_then(|r| r["nameid"].as_str()) {
+                reservations.insert(id);
+            }
+        }
+        if let Some(import) = script.get("crosschainimport").filter(|i| i.is_object())
+            && import["flags"]
+                .as_u64()
+                .is_none_or(|flags| flags & 0x40 == 0)
+        {
+            imports.push((index, import));
+        }
+    }
+    if primaries.is_empty() {
+        return operations;
+    }
+    // System-import companions repeat the main batch. Never infer an update
+    // inside an import whose generated output boundaries cannot be decoded.
+    let regions = imports
+        .iter()
+        .map(|&(index, import)| {
+            let (start, outputs) =
+                crate::defi::generated_region(raw, import, u32::try_from(index).ok()?)?;
+            Some(start..start + outputs.len())
+        })
+        .collect::<Vec<_>>();
+    for (index, id) in primaries {
+        let operation = if regions.iter().flatten().any(|r| r.contains(&index)) {
+            IdentityOperation::Import
+        } else if reservations.contains(id) {
+            IdentityOperation::Registration
+        } else if imports
+            .iter()
+            .zip(&regions)
+            .any(|((start, _), region)| region.is_none() && index > *start)
+        {
+            continue;
+        } else {
+            IdentityOperation::Update
+        };
+        operations.insert(index, operation);
+    }
+    operations
 }
 
 pub fn transaction_output_tags(raw: &Value) -> Vec<OutputTag> {
@@ -1042,8 +1115,8 @@ impl ObjectRoute {
 #[cfg(test)]
 mod defi_tests {
     use super::{
-        OutputTagKind, TransactionSummary, defi_currency_ids, emission_timelock, output_tags,
-        transaction_output_tags,
+        IdentityOperation, OutputTagKind, TransactionSummary, TransactionTag, defi_currency_ids,
+        emission_timelock, identity_operations, output_tags, transaction_output_tags,
     };
     use serde_json::json;
 
@@ -1345,14 +1418,108 @@ mod defi_tests {
         assert_eq!(emission_timelock(&transaction), None);
     }
 
+    const VRSC: &str = "i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV";
+    const VDEX: &str = "iHog9UCTrn95qpUBFCZ7kKz7qWdMA8MQ6N";
+
+    #[test]
+    fn node_identities_do_not_publish_identity_state() {
+        let raw = json!({"vout":[
+            {"scriptPubKey":{"acceptednotarization":{"nodes":[
+                {"nodeidentity":VRSC},{"nodeidentity":VDEX}
+            ]}}},
+            {"scriptPubKey":{"finalizenotarization":{"finalizationtype":1,"currencyid":VDEX,
+                "output":{"txid":"0".repeat(64),"voutnum":0}}}},
+            {"scriptPubKey":{"type":"pubkeyhash"}}
+        ]});
+        let tags = TransactionSummary {
+            txid: "a".repeat(64),
+            raw: Some(raw),
+        }
+        .tags();
+        assert_eq!(
+            tags.iter().map(TransactionTag::label).collect::<Vec<_>>(),
+            ["Accepted Notarization", "Pending Notarization Finalization"]
+        );
+    }
+
+    #[test]
+    fn incidental_identity_references_and_invalid_primaries_are_ignored() {
+        let raw = json!({
+            "vin":[{"prevout":{"scriptPubKey":{"identityprimary":{"identityaddress":VRSC}}}}],
+            "vout":[
+                {"scriptPubKey":{"identityprimary":"invalid"}},
+                {"scriptPubKey":{"identityprimary":{}}},
+                {"scriptPubKey":{"identityprimary":{"identityaddress":"invalid"}}},
+                {"scriptPubKey":{"identityregistration":"invalid"}},
+                {"scriptPubKey":{"identityreservation":{"nameid":VRSC}}},
+                {"scriptPubKey":{"reservetransfer":{"destination":{"identity":{"identityaddress":VRSC}}}}},
+                {"scriptPubKey":{"asm":"identity registration"}}
+            ]
+        });
+        let tags = TransactionSummary {
+            txid: "test".into(),
+            raw: Some(raw),
+        }
+        .tags();
+        assert_eq!(
+            tags.iter().map(TransactionTag::label).collect::<Vec<_>>(),
+            ["Reserve Transfer"]
+        );
+    }
+
+    #[test]
+    fn reservations_only_classify_the_matching_primary() {
+        for key in [
+            "identityreservation",
+            "identityadvancedreservation",
+            "identityregistration",
+        ] {
+            let raw = json!({"vout":[
+                {"scriptPubKey":{"identityprimary":{"identityaddress":VRSC}}},
+                {"scriptPubKey":{(key):{"nameid":VDEX}}},
+                {"scriptPubKey":{"identityprimary":{"identityaddress":VDEX}}}
+            ]});
+            let operations = identity_operations(&raw);
+            assert_eq!(operations[&0], IdentityOperation::Update);
+            assert_eq!(operations[&2], IdentityOperation::Registration);
+            assert_eq!(
+                TransactionSummary {
+                    txid: "test".into(),
+                    raw: Some(raw)
+                }
+                .tags(),
+                [
+                    TransactionTag::IdentityUpdate,
+                    TransactionTag::IdentityRegistration
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn generated_identity_is_an_import_but_an_unrelated_primary_is_an_update() {
+        let mut raw = json!({"vout":[
+            {"scriptPubKey":{"crosschainimport":{"numoutputs":1}}},
+            {"scriptPubKey":{"crosschainimport":{"flags":64}}},
+            {"scriptPubKey":{"notaryevidence":{"version":1}}},
+            {"scriptPubKey":{"identityprimary":{"identityaddress":VDEX}}},
+            {"scriptPubKey":{"identityprimary":{"identityaddress":VRSC}}}
+        ]});
+        let operations = identity_operations(&raw);
+        assert_eq!(operations[&3], IdentityOperation::Import);
+        assert_eq!(operations[&4], IdentityOperation::Update);
+        raw["vout"][0]["scriptPubKey"]["crosschainimport"]["numoutputs"] = json!(10);
+        assert!(identity_operations(&raw).is_empty());
+    }
+
     #[test]
     fn identity_registration_and_marketplace_commitments_do_not_collide() {
         let registration = TransactionSummary {
             txid: "registration".to_string(),
             raw: Some(json!({
                 "vout": [
-                    { "scriptPubKey": { "identityprimary": {} } },
-                    { "scriptPubKey": { "identityreservation": {} } }
+                    { "scriptPubKey": { "identityprimary": {"identityaddress":VRSC} } },
+                    { "scriptPubKey": { "identityreservation": {"nameid":VRSC} } }
                 ]
             })),
         };

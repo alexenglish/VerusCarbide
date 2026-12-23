@@ -1,7 +1,7 @@
 //! One formation per physical output. Transaction-level facts (for example
 //! omitted reserve value) may also have no corresponding transparent output.
 use super::*;
-use crate::domain::{BlockProductionKind, FinalizationTag, MarketplaceTag};
+use crate::domain::{BlockProductionKind, FinalizationTag, IdentityOperation, MarketplaceTag};
 use std::sync::LazyLock;
 
 static VRSC: LazyLock<String> = LazyLock::new(|| {
@@ -180,6 +180,7 @@ pub(super) fn objects(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let refunds = refund_region(raw, outputs);
+    let identities = crate::domain::identity_operations(raw);
     for (i, out) in outputs.iter().enumerate() {
         let script = &out["scriptPubKey"];
         let payment = marketplace_trace::native_amount(out).is_some_and(|n| n > 0)
@@ -190,20 +191,24 @@ pub(super) fn objects(
             Kind::Execution
         } else if let Some(k) = protocol(out, store) {
             k
-        } else if script["identityprimary"].is_object() {
-            if store
-                .oracle
-                .as_ref()
-                .is_some_and(|oracle| oracle.identity(&script["identityprimary"]))
-            {
-                Kind::Oracle
-            } else if has(TransactionTag::IdentityRegistration) {
-                Kind::Registration
-            } else {
-                Kind::Update
+        } else if script.get("identityprimary").is_some() {
+            match identities.get(&i) {
+                Some(IdentityOperation::Registration) => Kind::Registration,
+                Some(IdentityOperation::Update)
+                    if store
+                        .oracle
+                        .as_ref()
+                        .is_some_and(|oracle| oracle.identity(&script["identityprimary"])) =>
+                {
+                    Kind::Oracle
+                }
+                Some(IdentityOperation::Update) => Kind::Update,
+                // The import already has its own formation.
+                Some(IdentityOperation::Import) | None => continue,
             }
         } else if script["identityreservation"].is_object()
             || script["identityadvancedreservation"].is_object()
+            || script["identityregistration"].is_object()
         {
             Kind::Reveal
         } else if script.get("commitmenthash").is_some() && has(TransactionTag::NameCommitment) {
@@ -265,8 +270,8 @@ mod tests {
         );
         let outputs = vec![
             json!({"identityprimary":{"identityaddress":VRSC.as_str(),"contentmultimap":{(remove.clone()):[{(remove):{"version":1,"action":4}}]}}}),
-            json!({"identityprimary":{}}),
-            json!({"identityreservation":{}}),
+            json!({"identityprimary":{"identityaddress":notarization_ui::VETH_SYSTEM_ID}}),
+            json!({"identityreservation":{"nameid":notarization_ui::VETH_SYSTEM_ID}}),
             json!({"commitmenthash":{"hash":"01"}}),
             json!({"currencydefinition":{"options":256}}),
             json!({"currencydefinition":{"options":2080}}),
@@ -313,6 +318,24 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn mixed_identity_outputs_keep_their_own_operations() {
+        let raw = json!({"vout":[
+            {"scriptPubKey":{"identityprimary":{"identityaddress":VRSC.as_str()}}},
+            {"scriptPubKey":{"identityprimary":{"identityaddress":notarization_ui::VETH_SYSTEM_ID}}},
+            {"scriptPubKey":{"identityadvancedreservation":{"nameid":notarization_ui::VETH_SYSTEM_ID}}},
+            {"scriptPubKey":{"identityprimary":"invalid"}}
+        ]});
+        assert_eq!(classify(raw), [Update, Registration, Reveal]);
+        let imported: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/vdex-identity-import.json"
+        ))
+        .unwrap();
+        let kinds = classify(imported);
+        assert!(kinds.contains(&LocalIn));
+        assert!(!kinds.contains(&Update) && !kinds.contains(&Registration));
+    }
+
     #[test]
     fn waterfall_process_direction_and_finalizations() {
         let mut outputs = Vec::new();

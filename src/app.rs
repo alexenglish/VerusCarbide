@@ -14790,12 +14790,14 @@ fn block_decoration_spans(
     block: &BlockRecord,
     store: &ObjectStore,
 ) -> Vec<Span<'static>> {
-    let mut spans = block_tag_spans(theme, block, store);
-    if let Some(badge) = store.chain.block_badge(&block.summary.hash) {
-        if !spans.is_empty() {
-            spans.push(Span::raw(" "));
-        }
-        spans.push(badge_span(theme, badge));
+    let tags = block_tag_spans(theme, block, store);
+    let Some(badge) = store.chain.display_block_badge(&block.summary.hash) else {
+        return tags;
+    };
+    let mut spans = vec![badge_span(theme, badge)];
+    if !tags.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.extend(tags);
     }
     spans
 }
@@ -15289,10 +15291,11 @@ fn transaction_tags(tx: &TransactionSummary, store: &ObjectStore) -> Vec<Transac
         )
     });
     if let Some(raw) = &tx.raw {
-        if store
-            .oracle
-            .as_ref()
-            .is_some_and(|oracle| oracle.transaction(raw))
+        if tags.contains(&TransactionTag::IdentityUpdate)
+            && store
+                .oracle
+                .as_ref()
+                .is_some_and(|oracle| oracle.transaction(raw))
         {
             tags.push(TransactionTag::OracleUpdate);
         }
@@ -15840,6 +15843,7 @@ fn transaction_flows(raw: &Value, store: &ObjectStore) -> Vec<TransactionFlow> {
     let emission_timelock = emission_timelock(raw);
     let stake = crate::domain::is_stake_transaction(raw);
     let enforcement = stakeguard_enforcement(raw, store);
+    let identity_operations = crate::domain::identity_operations(raw);
     if let Some(outputs) = raw.get("vout").and_then(Value::as_array) {
         flows.extend(outputs.iter().enumerate().map(|(index, output)| {
             let script = output.get("scriptPubKey").unwrap_or(&Value::Null);
@@ -15866,12 +15870,16 @@ fn transaction_flows(raw: &Value, store: &ObjectStore) -> Vec<TransactionFlow> {
             }
 
             let mut annotations = Vec::new();
-            if store
-                .oracle
-                .as_ref()
-                .is_some_and(|oracle| oracle.identity(&script["identityprimary"]))
-            {
-                annotations.push(TransactionTag::OracleUpdate.label().to_owned());
+            if let Some(operation) = identity_operations.get(&index) {
+                annotations.push(operation.tag().label().to_owned());
+                if *operation == crate::domain::IdentityOperation::Update
+                    && store
+                        .oracle
+                        .as_ref()
+                        .is_some_and(|oracle| oracle.identity(&script["identityprimary"]))
+                {
+                    annotations.push(TransactionTag::OracleUpdate.label().to_owned());
+                }
             }
             market.output_evidence(index, &mut references, &mut annotations);
             annotations.extend(
@@ -23228,6 +23236,28 @@ mod tests {
     }
 
     #[test]
+    fn imported_primary_labels_the_output_transaction_and_block_without_an_update() {
+        let raw: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/vdex-identity-import.json"))
+                .unwrap();
+        let store = ObjectStore::default();
+        let theme = Theme::desert(crate::cli::EmojiMode::Off);
+        let mut block = test_block(1, "block", "import");
+        let flow = transaction_flows(&raw, &store)
+            .into_iter()
+            .find(|f| f.kind == TransactionFlowKind::Output && f.index == 5)
+            .unwrap();
+        assert!(flow.annotations.iter().any(|a| a == "Identity Import"));
+        block.summary.tx[0].raw = Some(raw);
+        let tags = display_transaction_tags(&block.summary.tx[0], &store);
+        assert!(tags.iter().any(|t| t == "Identity Import"));
+        assert!(!tags.iter().any(|t| t == "Identity Update"));
+        let spans = block_tag_spans(&theme, &block, &store);
+        assert!(spans.iter().any(|s| s.content.contains("Identity Import")));
+        assert!(!spans.iter().any(|s| s.content.contains("Identity Update")));
+    }
+
+    #[test]
     fn block_tags_aggregate_interesting_transaction_tags_only() {
         let mut block = test_block(1, "block", "coinbase-import");
         block.summary.tx[0].raw = Some(json!({
@@ -23251,6 +23281,17 @@ mod tests {
 
         assert!(!labels.contains(TransactionTag::Coinbase.label()));
         assert!(labels.contains("Import: Bridge.vETH"));
+
+        store.chain.reconciled = Some(Arc::default());
+        let lines = block_tile_lines(&theme, &store, &block, 80);
+        let badges = &lines.last().unwrap().spans;
+        assert_eq!(badges[0].content.trim(), "Unverified");
+        assert!(
+            badges
+                .iter()
+                .skip(1)
+                .any(|s| s.content.contains("Import: Bridge.vETH"))
+        );
     }
 
     #[test]

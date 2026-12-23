@@ -155,6 +155,7 @@ def run():
                 terminal.key(b'k\r', 1)
                 screen = terminal.read(0.3)
                 assert 'Transaction Overview' in screen and IMPORT in screen, screen
+                assert 'Identity Import' in screen and 'Identity Update' not in screen, screen
                 terminal.key(('/' + BURN + '\r').encode(), 1)
                 deadline = time.monotonic() + 12
                 while True:
@@ -210,7 +211,8 @@ def run():
                 screen = terminal.read(0.3)
                 assert 'Transaction Overview' in screen and f'{1:064x}' in screen, screen
                 terminal.key(b'h', 0.3)
-                terminal.key(b'j' * 12, 0.5)
+                # Repeated j events are intentionally coalesced. End reaches the bundle.
+                terminal.key(b'\x1b[F', 0.5)
                 screen = terminal.read(0.3)
                 assert 'Ask 258 VRSC' in screen, screen
                 assert 'price 0.00000039' not in screen, screen
@@ -222,7 +224,7 @@ def run():
                 assert 'Sort: expiry ascending' in screen and 'Open offers 1-' in screen, screen
                 terminal.key(b's', 0.3)
 
-                terminal.key(b'j' * 8, 0.3)
+                terminal.key(b'\x1b[F', 0.3)
                 terminal.key(b'r', 0.3)
                 screen = terminal.read(0.3)
                 assert 'Sort: name descending' in screen and 'Open offers 1-' in screen, screen

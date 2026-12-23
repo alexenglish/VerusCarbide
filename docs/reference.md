@@ -556,6 +556,19 @@ search requires a source that can return decoded block transactions.
 
 DeFi accounting keeps instruction principal, transfer custody and transaction fees distinct. Transfer custody includes explicit and valid gateway fee budgets and excludes mint principal. Protocol transactions show a public native delta and an unavailable consensus fee when descriptor accounting cannot be reconstructed. Missing required shielded public balances remain unknown; individual private values remain hidden.
 
+## Identity transaction labels
+
+Carbide classifies each decoded identity primary output separately. A matching
+reservation identifies an **Identity Registration**. A primary in the generated
+outputs of an import is an **Identity Import**. Other decoded primaries show
+**Identity Update**. This label identifies a new identity output without
+claiming which fields changed. If an import's output range is unavailable,
+Carbide leaves potentially imported primaries unclassified.
+
+References to an identity in inputs, payment destinations, or notarization
+nodes do not publish identity state. These labels use the decoded transaction
+and require no additional RPC calls.
+
 ## Badge capitalization
 
 Use Title Case for classification badges and sentence case for status and descriptive badges. Preserve protocol spellings such as PBaaS and StakeGuard, acronyms such as ID and NFT, and the case of currency and identity names. Use typed identifiers when filtering or matching classifications.

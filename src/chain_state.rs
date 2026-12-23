@@ -544,10 +544,16 @@ impl ChainState {
     }
 
     pub fn block_badge(&self, hash: &str) -> Option<StatusBadge> {
+        if self.reconciling && self.reconciled.is_some() {
+            return Some(StatusBadge::Unverified);
+        }
+        self.display_block_badge(hash)
+    }
+
+    /// Keep the displayed blocks and their badges on the same published snapshot
+    /// while a new tip is checked. Membership decisions still use block_badge.
+    pub fn display_block_badge(&self, hash: &str) -> Option<StatusBadge> {
         if let Some(branch) = &self.reconciled {
-            if self.reconciling {
-                return Some(StatusBadge::Unverified);
-            }
             if branch.detached.contains_key(hash) {
                 return Some(StatusBadge::Orphaned);
             }
@@ -869,6 +875,14 @@ mod tests {
         state.reconciling = true;
         assert_eq!(state.confirmations("active"), None);
         assert_eq!(state.block_badge("active"), Some(StatusBadge::Unverified));
+        assert_eq!(
+            state.display_block_badge("active"),
+            Some(StatusBadge::Active)
+        );
+        assert_eq!(
+            state.display_block_badge("unknown"),
+            Some(StatusBadge::Unverified)
+        );
         state.reconciling = false;
         state.online = false;
         assert_eq!(
