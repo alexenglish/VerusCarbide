@@ -6,6 +6,8 @@ Carbide is a terminal explorer and toolkit for Verus and PBaaS chains. It connec
 
 Select **Stream Blocks** to watch new blocks arrive. Move down to keep a particular block selected, or press `Tab` to browse recent transactions. On a narrow terminal, `Tab` switches which list is visible.
 
+[What’s new in Verus Carbide 0.2.0](RELEASE_NOTES.md)
+
 ## Build and run
 
 Carbide has only been tested on Debian 13.
