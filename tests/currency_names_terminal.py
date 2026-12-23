@@ -92,7 +92,10 @@ class Daemon(http.server.BaseHTTPRequestHandler):
         elif method == 'getaddresstxids':
             value = [BURN]
         elif method == 'getoffers':
-            value = getattr(self.server, 'marketplace', {}) if params[0] in (VDEX, 'vDEX') and params[1] else []
+            if params[:2] == [OWNER, False]:
+                value = getattr(self.server, 'identity_offers', {})
+            else:
+                value = getattr(self.server, 'marketplace', {}) if params[0] in (VDEX, 'vDEX') and params[1] else []
         elif method == 'getaddressutxos':
             value = []
         elif method == 'getrawmempool':
@@ -228,6 +231,37 @@ def run():
                 terminal.key(b'r', 0.3)
                 screen = terminal.read(0.3)
                 assert 'Sort: name descending' in screen and 'Open offers 1-' in screen, screen
+                terminal.close()
+                server.identity_offers = dict(offers=[
+                    dict(offer=dict(txid=SOURCE, offer={VRSC: 2}, accept=dict(identityid=OWNER))),
+                    dict(offer=dict(txid=FEE, offer=dict(identityid=OWNER), accept={VRSC: 3})),
+                ])
+                terminal = Terminal(root, conf, chain='vDEX')
+                terminal.key(b'/vARRR@\r', 1)
+                deadline = time.monotonic() + 12
+                while True:
+                    screen = terminal.read(0.2)
+                    if 'Shift-O open offers' in screen:
+                        break
+                    assert time.monotonic() < deadline, screen
+                assert 'Sell offers (1)' in screen and 'Buy offers (1)' in screen, screen
+                def checks():
+                    return server.calls.count(('getoffers', [OWNER, False, False]))
+                before = checks()
+                terminal.key(b'O', 0.4)
+                screen = terminal.read(0.2)
+                assert 'Open offers involving vARRR@' in screen, screen
+                assert screen.index('Sell offer') < screen.index('Buy offer'), screen
+                assert checks() == before
+                terminal.key(b'\r', 0.5)
+                assert 'Transaction Overview' in terminal.read(0.3), terminal.screen()
+                terminal.key(b'h', 0.3)
+                server.identity_offers = {}
+                terminal.key(b'\x1b[15~', 0.4)
+                assert 'No open offers remain' in terminal.read(0.3), terminal.screen()
+                terminal.key(b'h', 0.3)
+                screen = terminal.read(0.2)
+                assert 'Identity import transaction' in screen and 'Shift-O open offers' not in screen, screen
             finally:
                 terminal.close()
     finally:

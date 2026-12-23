@@ -397,8 +397,11 @@ struct MarketplaceSnapshot {
     offers: Vec<MarketplaceOffer>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct MarketplaceState {
+    identity: Option<String>,
+    checked_at: Option<Instant>,
+    checked_height: Option<u64>,
     subject: String,
     offers: Vec<MarketplaceOffer>,
     selected: usize,
@@ -628,6 +631,7 @@ enum Screen {
     Dashboard,
     Mempool,
     Marketplace,
+    IdentityOffers(Box<MarketplaceState>),
     Currency(Box<currency_ui::View>),
     Notarizations(Box<notarization_ui::View>),
     Witnesses(Box<witness_ui::View>),
@@ -5337,6 +5341,7 @@ fn run_loop(
                 continue;
             }
             match key.code {
+                KeyCode::Char('O') => open_identity_offers(state),
                 KeyCode::Char('/') => begin_search(state),
                 KeyCode::Char('c') => {
                     let at_cross_chain_entry =
@@ -5597,12 +5602,10 @@ fn run_loop(
                 code if matches!(state.screen, Screen::Mempool) && is_open_key(code) => {
                     open_selected_mempool_transaction(state, config, &tx);
                 }
-                KeyCode::Down | KeyCode::Char('j')
-                    if matches!(state.screen, Screen::Marketplace) =>
-                {
+                KeyCode::Down | KeyCode::Char('j') if state.screen.is_market() => {
                     select_next_marketplace_offer(state);
                 }
-                KeyCode::Up | KeyCode::Char('k') if matches!(state.screen, Screen::Marketplace) => {
+                KeyCode::Up | KeyCode::Char('k') if state.screen.is_market() => {
                     select_previous_marketplace_offer(state);
                 }
                 KeyCode::F(5)
@@ -5625,11 +5628,15 @@ fn run_loop(
                     state.mempool.retry_at = None;
                     state.mempool.needs_refresh = true;
                 }
-                KeyCode::F(5) if matches!(state.screen, Screen::Marketplace) => {
-                    state.marketplace.refresh_requested = true;
+                KeyCode::F(5) if state.screen.is_market() => {
+                    state
+                        .screen
+                        .market_mut(&mut state.marketplace)
+                        .refresh_requested = true;
                 }
-                KeyCode::Char('r') if matches!(state.screen, Screen::Marketplace) => {
-                    state.marketplace.descending = !state.marketplace.descending;
+                KeyCode::Char('r') if state.screen.is_market() => {
+                    let market = state.screen.market_mut(&mut state.marketplace);
+                    market.descending = !market.descending;
                     sort_marketplace_from_top(state);
                 }
                 KeyCode::Char('a') if matches!(state.screen, Screen::Block { .. }) => {
@@ -5645,7 +5652,7 @@ fn run_loop(
                         request_block_detail(state, config, &tx, BlockTarget::Hash(hash));
                     }
                 }
-                code if matches!(state.screen, Screen::Marketplace) && is_open_key(code) => {
+                code if state.screen.is_market() && is_open_key(code) => {
                     open_selected_marketplace_offer(state, config, &tx);
                 }
                 KeyCode::Down | KeyCode::Char('j') if matches!(state.screen, Screen::Dashboard) => {
@@ -6573,6 +6580,7 @@ fn run_loop(
                 }
             }
             redraw |= update_transaction_actions(state, config, &tx);
+            redraw |= sync_identity_market(state);
             redraw |= token_control::request_current(state, config, &tx);
             if config.daemon.control.state() != crate::sources::ConnectionState::Disabled {
                 initialize_identity_json(state);
@@ -7055,7 +7063,7 @@ fn request_currency_definitions(
     if let Screen::Currency(view) = &state.screen {
         requested.extend(defi_currency_ids(&view.document));
     }
-    for offer in &state.marketplace.offers {
+    for offer in &state.market().offers {
         for asset in [&offer.offered, &offer.accepted] {
             for currency_id in asset
                 .as_object()
@@ -7464,26 +7472,140 @@ fn refresh_mempool(
     }
 }
 
+impl Screen {
+    fn is_market(&self) -> bool {
+        matches!(self, Self::Marketplace | Self::IdentityOffers(_))
+    }
+
+    fn market_mut<'a>(&'a mut self, global: &'a mut MarketplaceState) -> &'a mut MarketplaceState {
+        match self {
+            Self::IdentityOffers(view) => view,
+            _ => global,
+        }
+    }
+}
+
+impl AppState {
+    fn market(&self) -> &MarketplaceState {
+        match &self.screen {
+            Screen::IdentityOffers(view) => view,
+            _ => &self.marketplace,
+        }
+    }
+}
+
+fn identity_with_offers(state: &AppState) -> Option<&IdentityVersionRecord> {
+    let Screen::Identity {
+        target,
+        mode: ViewMode::Overview,
+        ..
+    } = &state.screen
+    else {
+        return None;
+    };
+    let record = state.store.identity_for_target(target)?;
+    active_identity_offers(state, &record.identity_address)
+        .next()
+        .map(|_| record)
+}
+
+fn open_identity_offers(state: &mut AppState) {
+    let Some(record) = identity_with_offers(state) else {
+        return;
+    };
+    let view = MarketplaceState {
+        identity: Some(record.identity_address.clone()),
+        subject: friendly_identity_name(&record.fully_qualified_name),
+        ..Default::default()
+    };
+    push_screen(state, Screen::IdentityOffers(Box::new(view)));
+    sync_identity_market(state);
+}
+
+// Share the identity page's cached getoffers response. Keep the cursor, link
+// and sort in the navigation stack, independent of the global marketplace.
+fn sync_identity_market(state: &mut AppState) -> bool {
+    let Screen::IdentityOffers(view) = &state.screen else {
+        return false;
+    };
+    let Some(id) = view.identity.as_deref() else {
+        return false;
+    };
+    let entry = state.store.identity_offers.get(id);
+    let checked = entry.and_then(|e| e.checked_at);
+    let loading = entry.is_some_and(|e| e.loading);
+    let error = if !state.tip.healthy {
+        Some("Chain tip unavailable".to_string())
+    } else if let Some(error) = entry.and_then(|e| e.error.clone()) {
+        Some(error)
+    } else if checked.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+        Some("Awaiting current identity offers".into())
+    } else {
+        None
+    };
+    if view.checked_at == checked && view.checked_height == state.tip.height && view.error == error
+    {
+        let changed = view.loading != loading;
+        if let Screen::IdentityOffers(view) = &mut state.screen {
+            view.loading = loading;
+        }
+        return changed;
+    }
+    let selected = view.offers.get(view.selected).map(|o| o.txid.clone());
+    let offers: Vec<_> = active_identity_offers(state, id).cloned().collect();
+    for offer in &offers {
+        state
+            .store
+            .add_marketplace_tag(offer.txid.clone(), MarketplaceTag::Offer);
+    }
+    let Screen::IdentityOffers(view) = &mut state.screen else {
+        return false;
+    };
+    view.loading = loading;
+    view.error = error;
+    view.checked_at = checked;
+    view.checked_height = state.tip.height;
+    view.offers = offers;
+    update_marketplace_sort(state);
+    let market = state.screen.market_mut(&mut state.marketplace);
+    market.selected = market
+        .offers
+        .iter()
+        .position(|o| Some(&o.txid) == selected.as_ref())
+        .unwrap_or(0);
+    restore_marketplace_link(state);
+    true
+}
+
 fn request_identity_offers(state: &mut AppState, config: &Config, tx: &UnboundedSender<AppEvent>) {
     if state.auxiliary.is_some() {
         return;
     }
-    let Screen::Identity { target, .. } = &state.screen else {
-        return;
+    let (identity, force) = match &mut state.screen {
+        Screen::Identity { target, .. } => {
+            let Some(record) = state.store.identity_for_target(target) else {
+                return;
+            };
+            (record.identity_address.clone(), false)
+        }
+        Screen::IdentityOffers(view) => {
+            let Some(id) = view.identity.clone() else {
+                return;
+            };
+            (id, std::mem::take(&mut view.refresh_requested))
+        }
+        _ => return,
     };
-    let Some(record) = state.store.identity_for_target(target) else {
-        return;
-    };
-    let identity = record.identity_address.clone();
     let entry = state
         .store
         .identity_offers
         .entry(identity.clone())
         .or_default();
     if entry.loading
-        || entry
-            .checked_at
-            .is_some_and(|time| time.elapsed() < Duration::from_secs(10))
+        || !force
+            && entry
+                .checked_at
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(10))
     {
         return;
     }
@@ -7505,39 +7627,56 @@ fn request_identity_offers(state: &mut AppState, config: &Config, tx: &Unbounded
     });
 }
 
-fn identity_offer_labels(state: &AppState, identity: &str) -> Vec<&'static str> {
-    let Some(entry) = state.store.identity_offers.get(identity) else {
-        return Vec::new();
-    };
-    if !state.tip.healthy
-        || entry.error.is_some()
-        || entry
-            .checked_at
-            .is_none_or(|time| time.elapsed() > Duration::from_secs(30))
-    {
-        return Vec::new();
-    }
-    let mut buy = false;
-    let mut sell = false;
-    for offer in &entry.offers {
-        if state
-            .tip
-            .height
-            .is_some_and(|height| offer.expiry_height != 0 && offer.expiry_height <= height)
-        {
-            continue;
+impl MarketplaceOffer {
+    fn identity_side(&self, id: &str) -> Option<&'static str> {
+        if self.offered["identityid"].as_str() == Some(id) {
+            Some("Sell")
+        } else if self.accepted["identityid"].as_str() == Some(id) {
+            Some("Buy")
+        } else {
+            None
         }
-        sell |= offer.offered.get("identityid").and_then(Value::as_str) == Some(identity);
-        buy |= offer.accepted.get("identityid").and_then(Value::as_str) == Some(identity);
     }
-    let mut labels = Vec::new();
-    if buy {
-        labels.push("Buy offers");
+}
+
+fn active_identity_offers<'a>(
+    state: &'a AppState,
+    identity: &'a str,
+) -> impl Iterator<Item = &'a MarketplaceOffer> {
+    state
+        .store
+        .identity_offers
+        .get(identity)
+        .filter(|entry| {
+            state.tip.healthy
+                && entry.error.is_none()
+                && entry
+                    .checked_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(30))
+        })
+        .into_iter()
+        .flat_map(|entry| &entry.offers)
+        .filter(move |offer| {
+            offer.identity_side(identity).is_some()
+                && (offer.expiry_height == 0
+                    || state
+                        .tip
+                        .height
+                        .is_none_or(|height| offer.expiry_height > height))
+        })
+}
+
+fn identity_offer_labels(state: &AppState, identity: &str) -> Vec<String> {
+    let mut counts = [0, 0];
+    for offer in active_identity_offers(state, identity) {
+        counts[usize::from(offer.identity_side(identity) == Some("Buy"))] += 1;
     }
-    if sell {
-        labels.push("Sell offers");
-    }
-    labels
+    ["Sell", "Buy"]
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, count)| *count > 0)
+        .map(|(side, count)| format!("{side} offers ({count})"))
+        .collect()
 }
 
 fn request_marketplace_refresh_if_needed(
@@ -8455,7 +8594,7 @@ fn apply_app_event(state: &mut AppState, app_event: AppEvent) {
                         })
                         .unwrap_or(0)
                         .min(state.marketplace.offers.len().saturating_sub(1));
-                    restore_marketplace_link(state);
+                    restore_offer_link(&mut state.marketplace, &state.store);
                     state.marketplace.error = None;
                 }
                 Err(error) => state.marketplace.error = Some(error),
@@ -10157,6 +10296,7 @@ fn overview_summary_list_active(state: &AppState) -> bool {
         Screen::Dashboard
             | Screen::Mempool
             | Screen::Marketplace
+            | Screen::IdentityOffers(_)
             | Screen::Address { .. }
             | Screen::Block {
                 mode: ViewMode::Overview,
@@ -10176,7 +10316,7 @@ fn overview_summary_list_active(state: &AppState) -> bool {
 fn summary_page_size(state: &AppState, content_height: u16) -> usize {
     let tile_height = match &state.screen {
         Screen::Dashboard | Screen::Mempool => MEMPOOL_TILE_HEIGHT,
-        Screen::Marketplace => MARKETPLACE_TILE_HEIGHT,
+        Screen::Marketplace | Screen::IdentityOffers(_) => MARKETPLACE_TILE_HEIGHT,
         Screen::Bytes(_)
         | Screen::Notarizations(_)
         | Screen::Witnesses(_)
@@ -10196,7 +10336,7 @@ fn move_summary_page(state: &mut AppState, amount: usize, direction: isize) {
     let screen_kind = match &state.screen {
         Screen::Dashboard => 0,
         Screen::Mempool => 1,
-        Screen::Marketplace => 2,
+        Screen::Marketplace | Screen::IdentityOffers(_) => 2,
         Screen::Bytes(_)
         | Screen::Notarizations(_)
         | Screen::Witnesses(_)
@@ -10246,9 +10386,10 @@ fn select_summary_boundary(state: &mut AppState, end: bool) {
                 0
             };
         }
-        Screen::Marketplace => {
-            state.marketplace.selected = if end {
-                state.marketplace.offers.len().saturating_sub(1)
+        Screen::Marketplace | Screen::IdentityOffers(_) => {
+            let market = state.screen.market_mut(&mut state.marketplace);
+            market.selected = if end {
+                market.offers.len().saturating_sub(1)
             } else {
                 0
             };
@@ -10786,6 +10927,7 @@ fn toggle_view_mode(state: &mut AppState) {
         Screen::Dashboard
         | Screen::Mempool
         | Screen::Marketplace
+        | Screen::IdentityOffers(_)
         | Screen::Currencies(_)
         | Screen::Notarizations(_)
         | Screen::Bytes(_)
@@ -10832,19 +10974,20 @@ fn initialize_identity_json(state: &mut AppState) {
 }
 
 fn restore_marketplace_link(state: &mut AppState) {
-    if let Some(offer) = state.marketplace.offers.get(state.marketplace.selected) {
-        let links = marketplace_links(offer, &state.store);
-        state.marketplace.selected_link = state
-            .marketplace
+    restore_offer_link(
+        state.screen.market_mut(&mut state.marketplace),
+        &state.store,
+    )
+}
+
+fn restore_offer_link(market: &mut MarketplaceState, store: &ObjectStore) {
+    if let Some(offer) = market.offers.get(market.selected) {
+        let links = marketplace_links(offer, store);
+        market.selected_link = market
             .preferred_link
             .as_ref()
             .and_then(|preferred| links.iter().position(|link| link == preferred))
-            .unwrap_or(
-                state
-                    .marketplace
-                    .selected_link
-                    .min(links.len().saturating_sub(1)),
-            );
+            .unwrap_or(market.selected_link.min(links.len().saturating_sub(1)));
     }
 }
 
@@ -10869,8 +11012,7 @@ fn handle_marketplace_cycle_key(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> bool {
-    if !matches!(state.screen, Screen::Marketplace)
-        || modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    if !state.screen.is_market() || modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     {
         return false;
     }
@@ -10881,10 +11023,11 @@ fn handle_marketplace_cycle_key(
     match letter.to_ascii_lowercase() {
         'a' => select_marketplace_link(state, if reverse { -1 } else { 1 }),
         's' => {
-            state.marketplace.sort = if reverse {
-                state.marketplace.sort.previous()
+            let market = state.screen.market_mut(&mut state.marketplace);
+            market.sort = if reverse {
+                market.sort.previous()
             } else {
-                state.marketplace.sort.next()
+                market.sort.next()
             };
             sort_marketplace_from_top(state);
         }
@@ -10895,23 +11038,31 @@ fn handle_marketplace_cycle_key(
 
 fn sort_marketplace_from_top(state: &mut AppState) {
     update_marketplace_sort(state);
-    state.marketplace.selected = 0;
+    state.screen.market_mut(&mut state.marketplace).selected = 0;
     restore_marketplace_link(state);
 }
 
 fn update_marketplace_sort(state: &mut AppState) {
-    if !matches!(state.screen, Screen::Marketplace) {
+    if !state.screen.is_market() {
         return;
     }
-    let selected = state
-        .marketplace
+
+    let market = state.screen.market_mut(&mut state.marketplace);
+    let selected = market
         .offers
-        .get(state.marketplace.selected)
+        .get(market.selected)
         .map(|offer| offer.txid.clone());
-    let sort = state.marketplace.sort;
-    let descending = state.marketplace.descending;
+    let sort = market.sort;
+    let descending = market.descending;
     let store = &state.store;
-    state.marketplace.offers.sort_by(|a, b| {
+    market.offers.sort_by(|a, b| {
+        if let Some(id) = market.identity.as_deref() {
+            let buy = |offer: &MarketplaceOffer| offer.identity_side(id) == Some("Buy");
+            let side = buy(a).cmp(&buy(b));
+            if !side.is_eq() {
+                return side;
+            }
+        }
         let order = match sort {
             MarketplaceSort::Name => {
                 let order = marketplace_sort_name(a, store).cmp(&marketplace_sort_name(b, store));
@@ -10956,14 +11107,10 @@ fn update_marketplace_sort(state: &mut AppState) {
         };
         order.then_with(|| a.txid.cmp(&b.txid))
     });
-    if let Some(index) = selected.and_then(|id| {
-        state
-            .marketplace
-            .offers
-            .iter()
-            .position(|offer| offer.txid == id)
-    }) {
-        state.marketplace.selected = index;
+    if let Some(index) =
+        selected.and_then(|id| market.offers.iter().position(|offer| offer.txid == id))
+    {
+        market.selected = index;
     }
     restore_marketplace_link(state);
 }
@@ -10973,13 +11120,11 @@ fn request_marketplace_age_context(
     config: &Config,
     tx: &UnboundedSender<AppEvent>,
 ) {
-    if !matches!(state.screen, Screen::Marketplace)
-        || state.marketplace.sort != MarketplaceSort::Age
-    {
+    let market = state.market();
+    if !state.screen.is_market() || market.sort != MarketplaceSort::Age {
         return;
     }
-    let requested: Vec<_> = state
-        .marketplace
+    let requested: Vec<_> = market
         .offers
         .iter()
         .filter(|offer| {
@@ -11000,41 +11145,41 @@ fn request_marketplace_age_context(
 }
 
 fn select_next_marketplace_offer(state: &mut AppState) {
-    if !state.marketplace.offers.is_empty() {
-        state.marketplace.selected =
-            (state.marketplace.selected + 1).min(state.marketplace.offers.len().saturating_sub(1));
+    let market = state.screen.market_mut(&mut state.marketplace);
+
+    if !market.offers.is_empty() {
+        market.selected = (market.selected + 1).min(market.offers.len().saturating_sub(1));
         restore_marketplace_link(state);
     }
 }
 
 fn select_previous_marketplace_offer(state: &mut AppState) {
-    state.marketplace.selected = state.marketplace.selected.saturating_sub(1);
+    let market = state.screen.market_mut(&mut state.marketplace);
+
+    market.selected = market.selected.saturating_sub(1);
     restore_marketplace_link(state);
 }
 
 fn select_marketplace_link(state: &mut AppState, direction: isize) {
-    let count = state
-        .marketplace
+    let market = state.screen.market_mut(&mut state.marketplace);
+
+    let count = market
         .offers
-        .get(state.marketplace.selected)
+        .get(market.selected)
         .map(|offer| marketplace_links(offer, &state.store).len())
         .unwrap_or_default();
     if count > 0 {
-        let selected = state.marketplace.selected_link.min(count - 1);
-        state.marketplace.selected_link = if direction < 0 {
+        let selected = market.selected_link.min(count - 1);
+        market.selected_link = if direction < 0 {
             (selected + count - 1) % count
         } else {
             (selected + 1) % count
         };
-        state.marketplace.preferred_link = state
-            .marketplace
-            .offers
-            .get(state.marketplace.selected)
-            .and_then(|offer| {
-                marketplace_links(offer, &state.store)
-                    .get(state.marketplace.selected_link)
-                    .cloned()
-            });
+        market.preferred_link = market.offers.get(market.selected).and_then(|offer| {
+            marketplace_links(offer, &state.store)
+                .get(market.selected_link)
+                .cloned()
+        });
     }
 }
 
@@ -11043,22 +11188,13 @@ fn open_selected_marketplace_offer(
     config: &Config,
     tx: &UnboundedSender<AppEvent>,
 ) {
-    let Some(offer) = state
-        .marketplace
-        .offers
-        .get(state.marketplace.selected)
-        .cloned()
-    else {
+    let market = state.market();
+    let Some(offer) = market.offers.get(market.selected).cloned() else {
         return;
     };
     let links = marketplace_links(&offer, &state.store);
     let Some(link) = links
-        .get(
-            state
-                .marketplace
-                .selected_link
-                .min(links.len().saturating_sub(1)),
-        )
+        .get(market.selected_link.min(links.len().saturating_sub(1)))
         .cloned()
     else {
         return;
@@ -12046,7 +12182,9 @@ fn render(
             }
             Screen::Waterfall(_) => unreachable!("fullscreen view"),
             Screen::Mempool => render_mempool(frame, config, theme, state, now, layout[3]),
-            Screen::Marketplace => render_marketplace(frame, theme, state, layout[3]),
+            Screen::Marketplace | Screen::IdentityOffers(_) => {
+                render_marketplace(frame, theme, state, layout[3])
+            }
             Screen::Charts(view) => chart_ui::render(frame, theme, view, layout[3], |address| {
                 identity_display_value(&state.store, address, state.unmask_identity_addresses)
             }),
@@ -12576,6 +12714,7 @@ fn help_lines(theme: &Theme, state: &AppState, cache_path: &std::path::Path) -> 
         (
             "Identities",
             &[
+                "Shift-O opens current sell and buy offers for this identity | o opens the global marketplace",
                 "c opens the associated currency when Currency defined is shown | [ or p previous version | ] or n next version | v queries one historical reverse-index window",
             ],
         ),
@@ -13557,6 +13696,13 @@ fn footer_paragraph(state: &AppState, theme: &Theme, mouse_capture: bool) -> Par
         vec![
             Line::from(vec![
                 Span::styled("controls ", theme.muted()),
+                Span::raw(
+                    if state.auxiliary.is_none() && identity_with_offers(state).is_some() {
+                        "Shift-O open offers | "
+                    } else {
+                        ""
+                    },
+                ),
                 Span::raw(match linked_view {
                     Some(LinkedView::Currency(_)) => "c open currency | ",
                     Some(LinkedView::Identity(_)) => "c open identity | ",
@@ -13627,7 +13773,7 @@ fn control_help(screen: &Screen) -> &'static str {
         Screen::Mempool => {
             "j/k select transaction | Home/End first/last | PgUp/PgDn page | Enter opens | F5 refresh"
         }
-        Screen::Marketplace => {
+        Screen::Marketplace | Screen::IdentityOffers(_) => {
             "j/k select offer, a/Shift-A association next/prev, s/Shift-S sort next/prev, r reverse order, Enter opens, F5 refreshes"
         }
         Screen::Estimate(_) => "Left/h or Esc back",
@@ -13757,6 +13903,7 @@ fn screen_label(screen: &Screen, state: &AppState, theme: &Theme) -> String {
         Screen::Dashboard => theme.glyph("🖥", "▣").to_string(),
         Screen::Mempool => "Mempool".to_string(),
         Screen::Marketplace => "Marketplace".to_string(),
+        Screen::IdentityOffers(view) => format!("Open offers {}", view.subject),
         Screen::Waterfall(_) => "Waterfall".into(),
         Screen::Charts(_) => "Charts".to_string(),
         Screen::Estimate(_) => "Future estimate".to_string(),
@@ -14002,13 +14149,16 @@ fn render_mempool(
 }
 
 fn render_marketplace(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area: Rect) {
+    let market = state.market();
     let body = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(5), Constraint::Min(3)])
         .split(area);
-    let refresh = if state.marketplace.loading {
+    let refresh = if market.loading {
         "loading".to_string()
-    } else if let Some(hash) = state.marketplace.last_checked_tip.as_deref() {
+    } else if market.identity.is_some() {
+        "automatic (10s)".to_string()
+    } else if let Some(hash) = market.last_checked_tip.as_deref() {
         state
             .store
             .block(hash)
@@ -14021,9 +14171,9 @@ fn render_marketplace(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, ar
         Line::from(Span::styled("Marketplace", theme.focused())),
         Line::from(vec![
             Span::styled("Open offers involving ", theme.muted()),
-            Span::styled(state.marketplace.subject.clone(), theme.focused()),
+            Span::styled(market.subject.clone(), theme.focused()),
             Span::styled("  Count ", theme.muted()),
-            Span::raw(state.marketplace.offers.len().to_string()),
+            Span::raw(market.offers.len().to_string()),
         ]),
         Line::from(vec![
             Span::styled("Source ", theme.muted()),
@@ -14035,14 +14185,14 @@ fn render_marketplace(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, ar
     ];
     summary.push(Line::from(format!(
         "Sort: {} {}  (s: field, r: reverse)",
-        state.marketplace.sort.label(),
-        if state.marketplace.descending {
+        market.sort.label(),
+        if market.descending {
             "descending"
         } else {
             "ascending"
         }
     )));
-    if let Some(error) = &state.marketplace.error {
+    if let Some(error) = &market.error {
         summary.push(Line::from(vec![
             Span::styled("RPC error ", theme.negative()),
             Span::raw(error.clone()),
@@ -14055,11 +14205,13 @@ fn render_marketplace(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, ar
         body[0],
     );
 
-    if state.marketplace.offers.is_empty() {
-        let message = if state.marketplace.loading {
+    if market.offers.is_empty() {
+        let message = if market.loading {
             "Loading open marketplace offers..."
-        } else if state.marketplace.error.is_some() {
+        } else if market.error.is_some() {
             "Marketplace data is unavailable."
+        } else if market.identity.is_some() {
+            "No open offers remain for this identity."
         } else {
             "No open offers were returned for this currency."
         };
@@ -14076,13 +14228,13 @@ fn render_marketplace(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, ar
 }
 
 fn render_marketplace_tiles(frame: &mut Frame<'_>, theme: &Theme, state: &AppState, area: Rect) {
-    let count = state.marketplace.offers.len();
+    let market = state.market();
+    let count = market.offers.len();
     let visible =
         usize::from(area.height.saturating_sub(SECTION_HEADING_HEIGHT) / MARKETPLACE_TILE_HEIGHT)
             .max(1)
             .min(count);
-    let first = state
-        .marketplace
+    let first = market
         .selected
         .saturating_sub(visible / 2)
         .min(count.saturating_sub(visible));
@@ -14103,11 +14255,10 @@ fn render_marketplace_tiles(frame: &mut Frame<'_>, theme: &Theme, state: &AppSta
         .direction(Direction::Vertical)
         .constraints(vec![Constraint::Length(MARKETPLACE_TILE_HEIGHT); visible])
         .split(scroll_view::content_area(list_area, count > visible));
-    for (row, offer) in rows.iter().zip(&state.marketplace.offers[first..last]) {
-        let selected = state
-            .marketplace
+    for (row, offer) in rows.iter().zip(&market.offers[first..last]) {
+        let selected = market
             .offers
-            .get(state.marketplace.selected)
+            .get(market.selected)
             .is_some_and(|selected| selected.txid == offer.txid);
         let remaining = state
             .tip
@@ -14139,7 +14290,7 @@ fn render_marketplace_tiles(frame: &mut Frame<'_>, theme: &Theme, state: &AppSta
                 if index > 0 {
                     spans.push(Span::styled(" | ", theme.muted()));
                 }
-                let style = if selected && index == state.marketplace.selected_link {
+                let style = if selected && index == market.selected_link {
                     theme.selection_cursor()
                 } else {
                     theme.link()
@@ -14170,7 +14321,16 @@ fn render_marketplace_tiles(frame: &mut Frame<'_>, theme: &Theme, state: &AppSta
                 lines: vec![
                     justified_line(
                         vec![
-                            Span::raw("offer "),
+                            match market
+                                .identity
+                                .as_deref()
+                                .and_then(|id| offer.identity_side(id))
+                            {
+                                Some(side) => {
+                                    Span::styled(format!(" {side} offer  "), theme.status_badge())
+                                }
+                                None => Span::raw("offer "),
+                            },
                             theme.value_as(
                                 "offer transaction ID",
                                 short_id(&offer.txid),
@@ -25239,6 +25399,69 @@ mod tests {
     }
 
     #[test]
+    fn identity_offers_keep_global_sort_and_selection_and_follow_expiry() {
+        let mut state = regression_state();
+        let id = "i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV";
+        state.screen = identity_screen("VRSC@".into(), None);
+        state
+            .store
+            .insert_identity_version("VRSC@", test_identity_version(id, "VRSC@", 1));
+        state.tip.height = Some(1);
+        open_identity_offers(&mut state);
+        assert!(matches!(state.screen, Screen::Identity { .. }));
+        let mut sell = notes_offer("sale", "VRSC", Some(1.0));
+        sell.offered = json!({"identityid":id});
+        let mut buy = sell.clone();
+        buy.txid = "buy".into();
+        buy.expiry_height = 5;
+        std::mem::swap(&mut buy.offered, &mut buy.accepted);
+        state.marketplace.offers = vec![buy.clone(), sell.clone()];
+        state.marketplace.selected = 1;
+        state.marketplace.sort = MarketplaceSort::Price;
+        let mut other = sell.clone();
+        other.offered = json!({"amount":1});
+        other.txid = "unrelated".into();
+        handle_app_event(
+            &mut state,
+            AppEvent::IdentityOffers {
+                identity: id.into(),
+                result: Ok(vec![other, buy.clone(), sell.clone()]),
+            },
+        );
+        open_identity_offers(&mut state);
+        assert_eq!(state.market().offers.len(), 2);
+        assert_eq!(state.market().offers[0].txid, "sale");
+        assert_eq!(state.market().selected, 0);
+        handle_marketplace_cycle_key(&mut state, KeyCode::Char('s'), KeyModifiers::NONE);
+        select_next_marketplace_offer(&mut state);
+        select_marketplace_link(&mut state, 1);
+        push_screen(&mut state, transaction_screen("buy".into()));
+        pop_screen(&mut state);
+        assert_eq!(state.market().selected, 1);
+        assert_eq!(state.market().selected_link, 1);
+        handle_app_event(
+            &mut state,
+            AppEvent::IdentityOffers {
+                identity: id.into(),
+                result: Ok(vec![buy]),
+            },
+        );
+        sync_identity_market(&mut state);
+        assert_eq!(state.market().selected, 0);
+        assert_eq!(state.market().offers[0].txid, "buy");
+        state.tip.height = Some(5);
+        sync_identity_market(&mut state);
+        assert!(state.market().offers.is_empty());
+        pop_screen(&mut state);
+        assert!(matches!(state.screen, Screen::Identity { .. }));
+        assert!(identity_with_offers(&state).is_none());
+        open_marketplace_root(&mut state);
+        assert_eq!(state.market().sort, MarketplaceSort::Price);
+        assert_eq!(state.market().selected, 1);
+        assert_eq!(state.market().offers.len(), 2);
+    }
+
+    #[test]
     fn identity_offer_markers_distinguish_sides_and_clear_on_expiry_or_failed_refresh() {
         let mut state = regression_state();
         let id = "i5w5MuNik5NtLcYmNzcvaoixooEebB6MGV";
@@ -25256,7 +25479,7 @@ mod tests {
         );
         assert_eq!(
             identity_offer_labels(&state, id),
-            vec!["Buy offers", "Sell offers"]
+            vec!["Sell offers (1)", "Buy offers (1)"]
         );
         state.tip.height = Some(1000);
         assert!(identity_offer_labels(&state, id).is_empty());
